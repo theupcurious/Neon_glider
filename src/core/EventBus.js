@@ -67,5 +67,12 @@ export const Events = {
     SCORE_UPDATE: 'score:update',
     LEVEL_CHANGE: 'level:change',
     PLAYER_JUMP: 'player:jump',
-    PLAYER_COLLIDE: 'player:collide'
+    PLAYER_COLLIDE: 'player:collide',
+    // New events
+    COMBO_HIT: 'combo:hit',
+    NEAR_MISS: 'player:nearmiss',
+    HIGH_SCORE: 'score:highscore',
+    SHIP_UNLOCK: 'ship:unlock',
+    DAILY_COMPLETE: 'daily:complete'
 };
+

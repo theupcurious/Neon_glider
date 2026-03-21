@@ -3,12 +3,41 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Neon Glide: Starfighter Edition</title>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <title>NeonGlider - Space Arcade Game</title>
+    
+    <!-- SEO Meta Tags -->
+    <meta name="description" content="A fast-paced space game with stunning neon aesthetics and progressive difficulty. Pilot your starfighter through 7 challenging sectors.">
+    <meta name="keywords" content="game, arcade, space, neon, browser game, javascript">
+    <meta name="author" content="Upcurious">
+    
+    <!-- Open Graph / Social Media -->
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="NeonGlider — Space Arcade Game">
+    <meta property="og:description" content="Pilot your starfighter through 7 challenging sectors with stunning neon aesthetics.">
+    <meta property="og:image" content="og-image.png">
+    
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="NeonGlider — Space Arcade Game">
+    <meta name="twitter:description" content="Fast-paced space arcade game with neon aesthetics. By Upcurious.">
+    
+    <!-- Favicon -->
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
+    
+    <!-- Fonts & Styles -->
+    <link rel="stylesheet" href="dist/output.css">
     <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;500;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
+
+    <!-- Loading Screen -->
+    <div id="loadingScreen" class="loading-screen">
+        <div class="loading-content">
+            <div class="loading-spinner"></div>
+            <p class="loading-text">INITIALIZING SYSTEMS...</p>
+        </div>
+    </div>
 
     <!-- Canvas Layer -->
     <canvas id="gameCanvas"></canvas>
@@ -33,31 +62,79 @@
                 <span class="text-xs text-gray-400 uppercase tracking-widest">Score</span>
                 <span id="scoreDisplay" class="text-4xl text-white font-bold neon-text transition-transform duration-100">0</span>
             </div>
+            <div id="modeIndicator" class="hidden absolute top-6 left-1/2 -translate-x-1/2 text-xs text-yellow-400 uppercase tracking-widest bg-yellow-400/10 px-3 py-1 rounded-full">
+                🎯 DAILY CHALLENGE
+            </div>
             <div class="flex flex-col items-end mr-12"> 
                 <span class="text-xs text-gray-400 uppercase tracking-widest">Level</span>
                 <span id="levelDisplay" class="text-2xl text-white font-bold" style="color: #4ade80">1 // DRIFT</span>
             </div>
         </div>
 
+        <!-- Combo Display -->
+        <div id="comboDisplay" class="combo-display hidden">
+            <div id="comboText" class="combo-text"></div>
+        </div>
+
+        <!-- Ghost Indicator -->
+        <div id="ghostIndicator" class="ghost-indicator hidden">
+            <span class="ghost-icon">👻</span>
+            <span class="ghost-label">RACING YOUR BEST</span>
+        </div>
+
         <!-- Start Screen -->
-        <div id="startScreen" class="glass-panel p-10 rounded-2xl text-center interactive fade-in max-w-sm w-[90%] border-t-4 border-t-cyan-500">
-            <h1 class="text-5xl font-bold text-white mb-1 tracking-tighter neon-text">NEON GLIDE</h1>
+        <div id="startScreen" class="glass-panel p-8 rounded-2xl text-center interactive fade-in max-w-md w-[90%] border-t-4 border-t-cyan-500">
+            <h1 class="text-5xl font-bold text-white mb-1 tracking-tighter neon-text">NEON GLIDER</h1>
             <p class="text-cyan-400 mb-4 text-xs uppercase tracking-[0.2em]">Starfighter Protocol</p>
             
-            <div class="flex justify-center mb-6">
+            <div class="flex justify-center mb-4">
                 <div class="w-16 h-16 border border-white/20 rounded-full flex items-center justify-center tap-icon bg-white/5">
                     <div class="w-0 h-0 border-l-[10px] border-l-white border-y-[6px] border-y-transparent ml-1"></div>
                 </div>
             </div>
 
-            <p class="text-white text-lg font-medium mb-2">Tap to Engage Thrusters</p>
+            <p class="text-white text-lg font-medium mb-4">Tap to Engage Thrusters</p>
+            
+            <!-- Daily Challenge Button -->
+            <div class="mb-4">
+                <button id="dailyBtn" class="daily-challenge-btn w-full bg-gradient-to-r from-yellow-500/20 to-orange-500/20 border border-yellow-500/50 text-yellow-400 font-bold py-3 px-4 rounded-lg hover:from-yellow-500/30 hover:to-orange-500/30 transition-all uppercase tracking-widest text-sm flex items-center justify-center gap-2">
+                    <span>🎯</span>
+                    <span>Daily Challenge</span>
+                </button>
+                <div id="dailyInfo" class="text-xs text-gray-400 mt-2"></div>
+            </div>
+
+            <!-- Ship Selector Toggle -->
+            <details class="ship-selector-details">
+                <summary class="text-xs text-gray-400 uppercase tracking-widest cursor-pointer hover:text-white transition-colors py-2">
+                    🚀 Select Ship
+                </summary>
+                <div id="shipGrid" class="ship-grid mt-3"></div>
+            </details>
+        </div>
+
+        <!-- Pause Screen -->
+        <div id="pauseScreen" class="glass-panel p-10 rounded-2xl text-center fade-in hidden max-w-sm w-[90%] border-t-4 border-t-yellow-500 pointer-events-auto">
+            <h2 class="text-4xl font-bold text-yellow-500 mb-4 tracking-tight">PAUSED</h2>
+            <p class="text-gray-400 text-sm mb-6">Press ESC or tap to resume</p>
+            
+            <button id="resumeBtn" class="w-full bg-white text-black font-bold py-4 rounded-lg hover:bg-gray-200 transition-colors uppercase tracking-widest text-sm shadow-lg shadow-white/10 mb-3">
+                Resume
+            </button>
+            
+            <p class="text-xs text-gray-500">Hold to pause on mobile</p>
         </div>
 
         <!-- Game Over Screen -->
-        <div id="gameOverScreen" class="glass-panel p-10 rounded-2xl text-center fade-in hidden max-w-sm w-[90%] border-t-4 border-t-red-500 pointer-events-auto">
+        <div id="gameOverScreen" class="glass-panel p-8 rounded-2xl text-center fade-in hidden max-w-sm w-[90%] border-t-4 border-t-red-500 pointer-events-auto">
             <h2 class="text-4xl font-bold text-red-500 mb-2 tracking-tight">CRITICAL FAILURE</h2>
             
-            <div class="flex justify-between items-end border-b border-white/10 pb-4 mb-6 mt-6">
+            <!-- New High Score Badge -->
+            <div id="newHighScore" class="hidden new-high-score-badge mb-4">
+                <span class="text-yellow-400 text-lg font-bold">🏆 NEW HIGH SCORE!</span>
+            </div>
+            
+            <div class="flex justify-between items-end border-b border-white/10 pb-4 mb-4 mt-4">
                 <div class="text-left">
                     <p class="text-xs text-gray-400 uppercase">Score</p>
                     <p id="finalScore" class="text-3xl text-white font-bold">0</p>
@@ -67,20 +144,81 @@
                     <p id="bestScore" class="text-xl text-yellow-400 font-bold">0</p>
                 </div>
             </div>
+
+            <!-- Combo Stats -->
+            <div id="comboStats" class="hidden combo-stats mb-4"></div>
             
-            <button id="retryBtn" class="w-full bg-white text-black font-bold py-4 rounded-lg hover:bg-gray-200 transition-colors uppercase tracking-widest text-sm shadow-lg shadow-white/10 relative z-20">
-                Reboot System
-            </button>
+            <div class="flex gap-2 mb-4">
+                <button id="retryBtn" class="flex-1 bg-white text-black font-bold py-4 rounded-lg hover:bg-gray-200 transition-colors uppercase tracking-widest text-sm shadow-lg shadow-white/10 relative z-20">
+                    Reboot
+                </button>
+                <button id="shareBtn" class="share-btn flex-1 bg-white/10 border border-white/20 text-white font-bold py-4 rounded-lg hover:bg-white/20 transition-colors uppercase tracking-widest text-sm relative z-20">
+                    Share
+                </button>
+            </div>
+
+            <!-- Leaderboard -->
+            <details class="leaderboard-details">
+                <summary class="text-xs text-gray-400 uppercase tracking-widest cursor-pointer hover:text-white transition-colors py-2">
+                    🏆 Leaderboard
+                </summary>
+                <div id="leaderboardList" class="leaderboard-list mt-3"></div>
+            </details>
+        </div>
+
+        <!-- Name Input Modal -->
+        <div id="nameModal" class="hidden fixed inset-0 bg-black/80 flex items-center justify-center z-50 pointer-events-auto">
+            <div class="glass-panel p-6 rounded-2xl max-w-xs w-[90%] text-center">
+                <h3 class="text-xl font-bold text-white mb-4">Enter Your Name</h3>
+                <input id="nameInput" type="text" maxlength="20" placeholder="PILOT" 
+                    class="w-full bg-white/10 border border-white/20 rounded-lg px-4 py-3 text-white text-center uppercase tracking-widest focus:outline-none focus:border-cyan-500 mb-4">
+                <button id="submitScoreBtn" class="w-full bg-cyan-500 text-black font-bold py-3 rounded-lg hover:bg-cyan-400 transition-colors uppercase tracking-widest text-sm mb-2">
+                    Submit Score
+                </button>
+                <button id="skipScoreBtn" class="w-full bg-transparent text-gray-400 font-medium py-2 hover:text-white transition-colors text-sm">
+                    Skip
+                </button>
+            </div>
         </div>
 
         <!-- Level Transition Notification -->
-        <div id="levelNotif" class="absolute top-1/4 transition-opacity duration-500 opacity-0 pointer-events-none text-center">
+        <div id="levelNotif" class="absolute top-1/4 transition-all duration-500 opacity-0 pointer-events-none text-center">
             <p class="text-xs text-white uppercase tracking-[0.3em] mb-1">Sector Cleared</p>
             <h2 id="levelTitle" class="text-5xl font-bold text-white neon-text">PHASE 2</h2>
         </div>
 
+        <!-- Upcurious Attribution -->
+        <a id="upcuriousLink" href="https://theupcurious.com" target="_blank" rel="noreferrer"
+           class="absolute bottom-5 right-5 z-10 text-xs tracking-[0.2em] text-white/40 transition-colors hover:text-white/80 pointer-events-auto hidden">
+            by Upcurious
+        </a>
+
+        <!-- Hidden share card canvas -->
+        <canvas id="shareCanvas" class="hidden" width="1200" height="630"></canvas>
+
     </div>
 
-    <script type="module" src="src/main.js"></script>
+    <script type="module">
+        import { GameEngine } from './src/core/GameEngine.js';
+
+        // Hide loading screen when game is ready
+        document.addEventListener('DOMContentLoaded', () => {
+            const game = new GameEngine('gameCanvas');
+            
+            // Hide loading screen
+            const loadingScreen = document.getElementById('loadingScreen');
+            if (loadingScreen) {
+                loadingScreen.style.opacity = '0';
+                setTimeout(() => loadingScreen.remove(), 500);
+            }
+
+            // Expose for debugging
+            if (typeof window !== 'undefined') {
+                window.neonGliderGame = game;
+            }
+
+            console.log('🚀 NeonGlider initialized');
+        });
+    </script>
 </body>
 </html>

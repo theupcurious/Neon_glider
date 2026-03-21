@@ -1,10 +1,12 @@
 /**
  * Player - Spaceship entity with physics, trail, and rendering
+ * Supports multiple ship skins
  */
 
 import { Entity } from './Entity.js';
 import { EventBus, Events } from '../core/EventBus.js';
 import { getLevelConfig } from '../config/LevelConfig.js';
+import { getShipById } from '../config/ShipConfig.js';
 
 export class Player extends Entity {
     constructor(canvas) {
@@ -17,6 +19,11 @@ export class Player extends Entity {
         this.trail = [];
         this.frames = 0;
         this.currentLevelIdx = 0;
+        this.currentShipId = 'default';
+        this.currentShip = getShipById('default');
+
+        // Reduced motion preference
+        this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     }
 
     /**
@@ -40,6 +47,15 @@ export class Player extends Entity {
     }
 
     /**
+     * Set current ship skin
+     * @param {string} shipId - Ship ID
+     */
+    setShip(shipId) {
+        this.currentShipId = shipId;
+        this.currentShip = getShipById(shipId);
+    }
+
+    /**
      * Update player physics and state
      * @param {number} dt - Delta time
      */
@@ -60,8 +76,8 @@ export class Player extends Entity {
             EventBus.emit(Events.PLAYER_COLLIDE, { type: 'boundary' });
         }
 
-        // Update Trail
-        if (this.frames % 2 === 0) {
+        // Update Trail (skip if reduced motion)
+        if (!this.reducedMotion && this.frames % 2 === 0) {
             const cos = Math.cos(this.rotation);
             const sin = Math.sin(this.rotation);
             const tx = this.x - cos * 20;
@@ -74,15 +90,24 @@ export class Player extends Entity {
 
     /**
      * Apply jump impulse
+     * @returns {boolean} True if jump was applied
      */
     jump() {
         const config = getLevelConfig(this.currentLevelIdx);
         this.velocity = config.jump;
+
+        // Haptic feedback on mobile
+        if (navigator.vibrate) {
+            navigator.vibrate(10);
+        }
+
         EventBus.emit(Events.PLAYER_JUMP, {
             x: this.x - 20,
             y: this.y,
             color: config.color
         });
+
+        return true;
     }
 
     /**
@@ -106,21 +131,23 @@ export class Player extends Entity {
         const config = getLevelConfig(this.currentLevelIdx);
         const color = config.color;
 
-        // Draw Engine Trail
-        ctx.save();
-        ctx.lineCap = 'round';
-        for (let i = 0; i < this.trail.length - 1; i++) {
-            const p1 = this.trail[i];
-            const p2 = this.trail[i + 1];
-            const alpha = (i / this.trail.length) * 0.6;
-            ctx.strokeStyle = `rgba(255, 255, 255, ${alpha})`;
-            ctx.lineWidth = 1 + (i / this.trail.length) * 6;
-            ctx.beginPath();
-            ctx.moveTo(p1.x, p1.y);
-            ctx.lineTo(p2.x, p2.y);
-            ctx.stroke();
+        // Draw Engine Trail (skip if reduced motion)
+        if (!this.reducedMotion) {
+            ctx.save();
+            ctx.lineCap = 'round';
+            for (let i = 0; i < this.trail.length - 1; i++) {
+                const p1 = this.trail[i];
+                const p2 = this.trail[i + 1];
+                const alpha = (i / this.trail.length) * 0.6;
+                ctx.strokeStyle = `rgba(255, 255, 255, ${alpha})`;
+                ctx.lineWidth = 1 + (i / this.trail.length) * 6;
+                ctx.beginPath();
+                ctx.moveTo(p1.x, p1.y);
+                ctx.lineTo(p2.x, p2.y);
+                ctx.stroke();
+            }
+            ctx.restore();
         }
-        ctx.restore();
 
         // Draw Spaceship
         ctx.save();
@@ -129,8 +156,42 @@ export class Player extends Entity {
 
         // Dynamic Glow
         ctx.shadowBlur = 20;
-        ctx.shadowColor = color;
+        ctx.shadowColor = this.currentShip.colors?.accent || color;
 
+        // Use custom ship draw function if available
+        if (this.currentShip.draw && typeof this.currentShip.draw === 'function') {
+            this.currentShip.draw(ctx, color);
+        } else {
+            // Default ship rendering
+            this._drawDefaultShip(ctx, color);
+        }
+
+        // Engine Thrusters (Visual) - always use level color
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = color;
+
+        // Top thruster
+        ctx.beginPath();
+        ctx.moveTo(-15, 5);
+        ctx.lineTo(-22 - (this.reducedMotion ? 2 : Math.random() * 4), 5);
+        ctx.lineTo(-15, 8);
+        ctx.fill();
+
+        // Bottom thruster
+        ctx.beginPath();
+        ctx.moveTo(-15, -5);
+        ctx.lineTo(-22 - (this.reducedMotion ? 2 : Math.random() * 4), -5);
+        ctx.lineTo(-15, -8);
+        ctx.fill();
+
+        ctx.restore();
+    }
+
+    /**
+     * Draw default ship design
+     * @private
+     */
+    _drawDefaultShip(ctx, color) {
         // Main Fuselage
         ctx.fillStyle = "#ffffff";
         ctx.beginPath();
@@ -150,25 +211,17 @@ export class Player extends Entity {
         ctx.beginPath();
         ctx.ellipse(0, 0, 8, 3, 0, 0, Math.PI * 2);
         ctx.fill();
+    }
 
-        // Engine Thrusters (Visual)
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = color;
-
-        // Top thruster
-        ctx.beginPath();
-        ctx.moveTo(-15, 5);
-        ctx.lineTo(-22 - (Math.random() * 4), 5); // Flicker
-        ctx.lineTo(-15, 8);
-        ctx.fill();
-
-        // Bottom thruster
-        ctx.beginPath();
-        ctx.moveTo(-15, -5);
-        ctx.lineTo(-22 - (Math.random() * 4), -5); // Flicker
-        ctx.lineTo(-15, -8);
-        ctx.fill();
-
-        ctx.restore();
+    /**
+     * Get current position and rotation for ghost recording
+     * @returns {Object}
+     */
+    getState() {
+        return {
+            x: this.x,
+            y: this.y,
+            rotation: this.rotation
+        };
     }
 }

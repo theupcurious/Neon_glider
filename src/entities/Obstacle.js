@@ -1,17 +1,81 @@
 /**
- * Obstacle - Pipe obstacles with spawning, movement, and collision detection
+ * Obstacle - Pipe obstacles with spawning, movement, collision and near-miss detection
+ * Uses object pooling for performance
  */
 
 import { EventBus, Events } from '../core/EventBus.js';
 import { getLevelConfig } from '../config/LevelConfig.js';
 
+const MAX_OBSTACLES = 10;
+
 export class ObstacleManager {
     constructor(canvas) {
         this.canvas = canvas;
-        this.list = [];
+        this.pool = []; // Object pool
+        this.active = []; // Active obstacles
         this.spawnTimer = 0;
         this.currentLevelIdx = 0;
         this.frames = 0;
+
+        // Daily challenge RNG reference
+        this.dailyRNG = null;
+
+        // Initialize pool
+        this._initPool();
+    }
+
+    /**
+     * Initialize object pool
+     * @private
+     */
+    _initPool() {
+        for (let i = 0; i < MAX_OBSTACLES; i++) {
+            this.pool.push(this._createObstacle());
+        }
+    }
+
+    /**
+     * Create a new obstacle object
+     * @private
+     */
+    _createObstacle() {
+        return {
+            x: 0,
+            y: 0,
+            gap: 200,
+            width: 60,
+            passed: false,
+            scored: false,
+            nearMissChecked: false,
+            moving: false,
+            moveOffset: 0,
+            baseY: 0,
+            active: false
+        };
+    }
+
+    /**
+     * Get an obstacle from the pool
+     * @private
+     */
+    _getFromPool() {
+        let obstacle = this.pool.pop();
+        if (!obstacle) {
+            obstacle = this._createObstacle();
+        }
+        return obstacle;
+    }
+
+    /**
+     * Return an obstacle to the pool
+     * @private
+     */
+    _returnToPool(obstacle) {
+        obstacle.active = false;
+        obstacle.passed = false;
+        obstacle.scored = false;
+        obstacle.nearMissChecked = false;
+        this.pool.push(obstacle);
     }
 
     /**
@@ -23,10 +87,29 @@ export class ObstacleManager {
     }
 
     /**
+     * Set daily challenge RNG for seeded spawning
+     * @param {Object} dailyChallenge - DailyChallenge instance
+     */
+    setDailyRNG(dailyChallenge) {
+        this.dailyRNG = dailyChallenge;
+    }
+
+    /**
+     * Clear daily RNG
+     */
+    clearDailyRNG() {
+        this.dailyRNG = null;
+    }
+
+    /**
      * Reset all obstacles
      */
     reset() {
-        this.list = [];
+        // Return all active obstacles to pool
+        while (this.active.length > 0) {
+            const obstacle = this.active.pop();
+            this._returnToPool(obstacle);
+        }
         this.spawnTimer = 0;
         this.frames = 0;
     }
@@ -39,18 +122,29 @@ export class ObstacleManager {
         const minHeight = 50;
         const maxPos = this.canvas.height - minHeight - config.gap;
         const minPos = minHeight;
-        const topHeight = Math.floor(Math.random() * (maxPos - minPos + 1)) + minPos;
 
-        this.list.push({
-            x: this.canvas.width,
-            y: topHeight,
-            gap: config.gap,
-            width: 60,
-            passed: false,
-            moving: config.movePipe,
-            moveOffset: Math.random() * Math.PI * 2,
-            baseY: topHeight
-        });
+        // Use seeded RNG if in daily challenge mode
+        let topHeight;
+        if (this.dailyRNG && this.dailyRNG.isActive) {
+            topHeight = this.dailyRNG.getSeededPipeHeight(minPos, maxPos);
+        } else {
+            topHeight = Math.floor(Math.random() * (maxPos - minPos + 1)) + minPos;
+        }
+
+        const obstacle = this._getFromPool();
+        obstacle.x = this.canvas.width;
+        obstacle.y = topHeight;
+        obstacle.gap = config.gap;
+        obstacle.width = 60;
+        obstacle.passed = false;
+        obstacle.scored = false;
+        obstacle.nearMissChecked = false;
+        obstacle.moving = config.movePipe;
+        obstacle.moveOffset = Math.random() * Math.PI * 2;
+        obstacle.baseY = topHeight;
+        obstacle.active = true;
+
+        this.active.push(obstacle);
     }
 
     /**
@@ -58,6 +152,7 @@ export class ObstacleManager {
      * @param {number} dt - Delta time
      * @param {Object} playerHitbox - Player hitbox for collision
      * @param {number} playerX - Player X position for scoring
+     * @returns {Object|null} Near-miss data if detected
      */
     update(dt, playerHitbox, playerX) {
         const config = getLevelConfig(this.currentLevelIdx);
@@ -73,9 +168,11 @@ export class ObstacleManager {
             this.spawn();
         }
 
+        let nearMissResult = null;
+
         // Move & Collision
-        for (let i = this.list.length - 1; i >= 0; i--) {
-            const p = this.list[i];
+        for (let i = this.active.length - 1; i >= 0; i--) {
+            const p = this.active[i];
             p.x -= config.speed * dt;
 
             // Vertical Oscillation (Level 3+)
@@ -113,18 +210,82 @@ export class ObstacleManager {
                 ) {
                     EventBus.emit(Events.PLAYER_COLLIDE, { type: 'obstacle', pipe: p });
                 }
+
+                // Near-miss detection (for combo system)
+                if (!p.nearMissChecked && playerHitbox.x > p.x && playerHitbox.x < p.x + p.width) {
+                    const nearMiss = this._checkNearMiss(playerHitbox, p);
+                    if (nearMiss) {
+                        nearMissResult = nearMiss;
+                        EventBus.emit(Events.NEAR_MISS, nearMiss);
+                    }
+                    p.nearMissChecked = true;
+                }
             }
 
             // Score Update
-            if (p.x + p.width < playerX && !p.passed) {
-                p.passed = true;
+            if (p.x + p.width < playerX && !p.scored) {
+                p.scored = true;
                 EventBus.emit(Events.SCORE_UPDATE, { increment: 1 });
             }
 
-            // Remove off-screen
+            // Remove off-screen (return to pool)
             if (p.x < -100) {
-                this.list.splice(i, 1);
+                this.active.splice(i, 1);
+                this._returnToPool(p);
             }
+        }
+
+        return nearMissResult;
+    }
+
+    /**
+     * Check for near-miss with an obstacle
+     * @private
+     */
+    _checkNearMiss(playerHitbox, obstacle) {
+        const nearMissThreshold = 25;
+        const playerCenterY = playerHitbox.y + playerHitbox.height / 2;
+        const gapTop = obstacle.y;
+        const gapBottom = obstacle.y + obstacle.gap;
+
+        const distFromTop = playerCenterY - gapTop;
+        const distFromBottom = gapBottom - playerCenterY;
+        const minDist = Math.min(distFromTop, distFromBottom);
+
+        if (minDist > 0 && minDist <= nearMissThreshold) {
+            return {
+                distance: minDist,
+                position: distFromTop < distFromBottom ? 'top' : 'bottom',
+                intensity: 1 - (minDist / nearMissThreshold),
+                obstacleX: obstacle.x
+            };
+        }
+
+        return null;
+    }
+
+    /**
+     * Draw a rectangle with optionally-rounded corners.
+     * Falls back to a plain rect on browsers without ctx.roundRect (Safari < 16.4).
+     * @private
+     */
+    _roundedRect(ctx, x, y, w, h, radii) {
+        if (typeof ctx.roundRect === 'function') {
+            ctx.roundRect(x, y, w, h, radii);
+        } else {
+            const [tl, tr, br, bl] = Array.isArray(radii)
+                ? radii
+                : [radii, radii, radii, radii];
+            ctx.moveTo(x + tl, y);
+            ctx.lineTo(x + w - tr, y);
+            ctx.arcTo(x + w, y, x + w, y + tr, tr);
+            ctx.lineTo(x + w, y + h - br);
+            ctx.arcTo(x + w, y + h, x + w - br, y + h, br);
+            ctx.lineTo(x + bl, y + h);
+            ctx.arcTo(x, y + h, x, y + h - bl, bl);
+            ctx.lineTo(x, y + tl);
+            ctx.arcTo(x, y, x + tl, y, tl);
+            ctx.closePath();
         }
     }
 
@@ -139,18 +300,18 @@ export class ObstacleManager {
         ctx.shadowBlur = 15;
         ctx.shadowColor = config.color;
 
-        for (const p of this.list) {
+        for (const p of this.active) {
             ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
 
             // Top Pipe
             ctx.beginPath();
-            ctx.roundRect(p.x, -100, p.width, p.y + 100, [0, 0, 8, 8]);
+            this._roundedRect(ctx, p.x, -100, p.width, p.y + 100, [0, 0, 8, 8]);
             ctx.fill();
             ctx.stroke();
 
             // Bottom Pipe
             ctx.beginPath();
-            ctx.roundRect(p.x, p.y + p.gap, p.width, this.canvas.height + 100, [8, 8, 0, 0]);
+            this._roundedRect(ctx, p.x, p.y + p.gap, p.width, this.canvas.height + 100, [8, 8, 0, 0]);
             ctx.fill();
             ctx.stroke();
 
@@ -164,5 +325,13 @@ export class ObstacleManager {
             ctx.globalAlpha = 1.0;
         }
         ctx.shadowBlur = 0;
+    }
+
+    /**
+     * Get count of active obstacles
+     * @returns {number}
+     */
+    getActiveCount() {
+        return this.active.length;
     }
 }

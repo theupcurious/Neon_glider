@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#0f172a"/>
+      <stop offset="100%" style="stop-color:#022c22"/>
+    </linearGradient>
+    <filter id="glow">
+      <feGaussianBlur stdDeviation="2" result="coloredBlur"/>
+      <feMerge>
+        <feMergeNode in="coloredBlur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  
+  <!-- Background -->
+  <rect width="100" height="100" fill="url(#bg)" rx="20"/>
+  
+  <!-- Stars -->
+  <circle cx="15" cy="20" r="1" fill="white" opacity="0.5"/>
+  <circle cx="85" cy="15" r="1.5" fill="white" opacity="0.4"/>
+  <circle cx="75" cy="80" r="1" fill="white" opacity="0.3"/>
+  <circle cx="25" cy="75" r="1" fill="white" opacity="0.5"/>
+  
+  <!-- Spaceship -->
+  <g transform="translate(50, 50) rotate(-15)" filter="url(#glow)">
+    <!-- Main body -->
+    <polygon points="25,0 -10,10 -15,18 -15,5 -22,0 -15,-5 -15,-18 -10,-10" 
+             fill="white" stroke="#4ade80" stroke-width="1"/>
+    
+    <!-- Cockpit -->
+    <ellipse cx="2" cy="0" rx="8" ry="3" fill="#111"/>
+    
+    <!-- Engine glow -->
+    <polygon points="-15,5 -28,5 -15,9" fill="#4ade80"/>
+    <polygon points="-15,-5 -28,-5 -15,-9" fill="#4ade80"/>
+  </g>
+  
+  <!-- Trail -->
+  <path d="M 20 58 Q 10 62, 5 65" stroke="white" stroke-width="3" fill="none" opacity="0.5" stroke-linecap="round"/>
+  <path d="M 15 60 Q 8 63, 3 68" stroke="white" stroke-width="2" fill="none" opacity="0.3" stroke-linecap="round"/>
+</svg>
