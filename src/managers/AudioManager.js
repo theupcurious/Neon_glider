@@ -5,7 +5,7 @@
 
 export class AudioManager {
     constructor() {
-        // Background music — local file, silently skipped if absent
+        // Background music — falls back silently if unavailable
         this.bgm = new Audio('audio/bgm.ogg');
         this.bgm.loop = true;
         this.bgm.volume = 0.4;
