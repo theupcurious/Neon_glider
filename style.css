@@ -415,6 +415,7 @@ body.playing #settingsBtn { display: none; }
     margin: 14px 0 0;
     color: var(--muted);
     font-size: 0.92rem;
+    text-wrap: balance;
 }
 
 .menu-stats {
