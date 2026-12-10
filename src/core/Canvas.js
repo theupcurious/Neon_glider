@@ -3,8 +3,9 @@
  * rendering on high-density screens.
  *
  * The playfield is VIEW_H logical units tall and between MIN_VIEW_W and
- * MAX_VIEW_W wide. Anything outside it (letterbox / pillarbox) shows the
- * background only.
+ * MAX_VIEW_W wide, so jumps and gaps are the same size on every screen.
+ * Wide screens get a wider field (up to 21:9 fills the window); on tall
+ * screens the scene continues into the bands above and below the rails.
  */
 
 import { VIEW_H, MIN_VIEW_W, MAX_VIEW_W } from '../config/GameConfig.js';

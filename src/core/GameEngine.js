@@ -547,6 +547,7 @@ export class GameEngine {
         if (this.state === STATE.MENU) this._autopilot();
 
         if (alive) this.player.update(speed, this.obstacles.gravityAt(this.player.x));
+        this.obstacles.score = this.state === STATE.PLAYING ? this.scoreManager.getScore() : null;
         if (worldMoving) this.obstacles.update(alive ? this.player : null, speed);
 
         if (this.state === STATE.PLAYING) {
@@ -587,9 +588,11 @@ export class GameEngine {
         this.background.drawScreen(ctx, this.palette);
 
         c.worldSpace(this.effects.shakeX, this.effects.shakeY);
+        // Clip to the window, not the playfield: on tall screens the columns
+        // continue past the rails into the bands, so nothing looks cropped
         ctx.save();
         ctx.beginPath();
-        ctx.rect(0, 0, c.width, VIEW_H);
+        ctx.rect(-c.offsetX / c.scale, -c.offsetY / c.scale, c.cssW / c.scale, c.cssH / c.scale);
         ctx.clip();
 
         this.background.drawField(ctx, this.palette);

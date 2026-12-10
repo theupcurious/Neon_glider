@@ -97,18 +97,29 @@ export class BackgroundSystem {
             ctx.fillRect(s.x * cssW, s.y * cssH, s.size, s.size);
         }
 
-        // Darken the area outside the playfield so the arena reads clearly
+        // Outside the playfield (bands on tall or ultra-wide screens) the
+        // scene carries on and fades gently towards the window edge, so the
+        // game still reads as full screen; the rails mark the deadly bounds
         const { offsetX, offsetY, scale } = this.canvas;
         const fw = this.canvas.width * scale;
         const fh = VIEW_H * scale;
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+        const fade = (x0, y0, x1, y1) => {
+            const g = ctx.createLinearGradient(x0, y0, x1, y1);
+            g.addColorStop(0, 'rgba(0, 0, 0, 0)');
+            g.addColorStop(1, 'rgba(0, 0, 0, 0.4)');
+            return g;
+        };
         if (offsetY > 0) {
+            ctx.fillStyle = fade(0, offsetY, 0, 0);
             ctx.fillRect(0, 0, cssW, offsetY);
+            ctx.fillStyle = fade(0, offsetY + fh, 0, cssH);
             ctx.fillRect(0, offsetY + fh, cssW, cssH - offsetY - fh);
         }
         if (offsetX > 0) {
-            ctx.fillRect(0, Math.max(0, offsetY), offsetX, fh);
-            ctx.fillRect(offsetX + fw, Math.max(0, offsetY), cssW - offsetX - fw, fh);
+            ctx.fillStyle = fade(offsetX, 0, 0, 0);
+            ctx.fillRect(0, 0, offsetX, cssH);
+            ctx.fillStyle = fade(offsetX + fw, 0, cssW, 0);
+            ctx.fillRect(offsetX + fw, 0, cssW - offsetX - fw, cssH);
         }
     }
 

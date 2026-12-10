@@ -16,6 +16,7 @@
 
 import { EventBus, Events } from '../core/EventBus.js';
 import { CourseGenerator } from '../course/CourseGenerator.js';
+import { getLevelForScore } from '../config/LevelConfig.js';
 import {
     VIEW_H, SPAWN_X, FIRST_PIPE_X, NEAR_MISS_PX, PLAYER_X
 } from '../config/GameConfig.js';
@@ -26,6 +27,7 @@ const PORTAL_IN = '#fb923c';
 const PORTAL_OUT = '#38bdf8';
 const SHIP_RADIUS = 7;
 const BEAM_HALF = 3;
+const BLEED = 1200; // columns run past the rails into the letterbox bands on tall screens
 
 const SCORING = new Set(['pylon', 'laser', 'sweeper', 'crusher', 'portal']);
 
@@ -44,6 +46,7 @@ export class ObstacleManager {
         this.levelIdx = 0;
         this.rng = Math.random;
         this.cursorX = FIRST_PIPE_X;
+        this.score = null; // current score while playing; null in attract mode
         this.reducedMotion = typeof window !== 'undefined' && window.matchMedia
             ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
             : false;
@@ -66,10 +69,26 @@ export class ObstacleManager {
         this._fill();
     }
 
+    /**
+     * Generate the course up to SPAWN_X. Patterns are generated well before
+     * the ship reaches them, so each one uses the sector the ship will be in
+     * when it gets there: the current score plus every scoring element still
+     * ahead. Combo bonuses only push the real score higher, so a sector's
+     * mechanic never arrives before its banner.
+     */
     _fill() {
+        if (this.cursorX > SPAWN_X) return;
+        let pending = 0;
+        for (const el of this.active) if (SCORING.has(el.type) && !el.scored) pending++;
         while (this.cursorX <= SPAWN_X) {
-            const pattern = this.gen.next(this.levelIdx);
-            for (const spec of pattern.elements) this._spawn(spec, this.cursorX + spec.dx);
+            const level = this.score === null
+                ? this.levelIdx
+                : Math.max(this.levelIdx, getLevelForScore(this.score + pending));
+            const pattern = this.gen.next(level);
+            for (const spec of pattern.elements) {
+                this._spawn(spec, this.cursorX + spec.dx);
+                if (SCORING.has(spec.type)) pending++;
+            }
             this.cursorX += pattern.length;
         }
     }
@@ -312,15 +331,15 @@ export class ObstacleManager {
                 case 'laser': {
                     const top = el.prevTop + (el.top - el.prevTop) * alpha;
                     const bottom = el.prevBottom + (el.bottom - el.prevBottom) * alpha;
-                    this._segment(ctx, el.w, -400, top, palette, top, pulse);
-                    this._segment(ctx, el.w, bottom, VIEW_H + 400, palette, bottom, pulse);
+                    this._segment(ctx, el.w, -BLEED, top, palette, top, pulse);
+                    this._segment(ctx, el.w, bottom, VIEW_H + BLEED, palette, bottom, pulse);
                     if (el.type === 'crusher') this._drawCrusherFaces(ctx, el, top, bottom);
                     if (el.type === 'laser') this._drawLaser(ctx, el);
                     if (el.type === 'sweeper') this._drawArm(ctx, el, x);
                     break;
                 }
                 case 'portal':
-                    this._segment(ctx, el.w, -400, VIEW_H + 400, palette, null, pulse);
+                    this._segment(ctx, el.w, -BLEED, VIEW_H + BLEED, palette, null, pulse);
                     this._drawPortal(ctx, el);
                     break;
             }
@@ -418,14 +437,14 @@ export class ObstacleManager {
     _drawFlip(ctx, el, x) {
         ctx.save();
         ctx.fillStyle = 'rgba(192, 132, 252, 0.08)';
-        ctx.fillRect(x, 0, el.w, VIEW_H);
+        ctx.fillRect(x, -BLEED, el.w, VIEW_H + BLEED * 2);
 
         ctx.strokeStyle = 'rgba(192, 132, 252, 0.6)';
         ctx.lineWidth = 2;
         ctx.setLineDash([10, 8]);
         ctx.beginPath();
-        ctx.moveTo(x, 0); ctx.lineTo(x, VIEW_H);
-        ctx.moveTo(x + el.w, 0); ctx.lineTo(x + el.w, VIEW_H);
+        ctx.moveTo(x, -BLEED); ctx.lineTo(x, VIEW_H + BLEED);
+        ctx.moveTo(x + el.w, -BLEED); ctx.lineTo(x + el.w, VIEW_H + BLEED);
         ctx.stroke();
         ctx.setLineDash([]);
 

@@ -8,7 +8,7 @@
 
 export const VIEW_H = 720;          // Logical playfield height
 export const MIN_VIEW_W = 600;      // Narrowest playfield (portrait phones get letterboxed)
-export const MAX_VIEW_W = 1000;     // Widest playfield (ultrawide gets pillarboxed)
+export const MAX_VIEW_W = 1800;     // Widest playfield: 16:9 and 21:9 fill the screen edge to edge
 
 export const TICK_MS = 1000 / 60;   // Fixed simulation step
 export const MAX_FRAME_MS = 250;    // Ignore huge gaps (tab switches, breakpoints)
