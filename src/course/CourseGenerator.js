@@ -165,31 +165,40 @@ export class CourseGenerator {
     }
 
     laser() {
-        const gap = Math.max(250, this.gap + 70);
+        // Each half is nearly a full sector gap: the dark half is the real
+        // opening, so it must be as forgiving as a pylon gap
+        const gap = this.gap * 2 - 20;
         // Either half may be the open one on arrival: both must be reachable
         const center = this._place(this.y + this.rand(-60, 60), gap / 2, 0, gap / 4);
         // The halves alternate on approach, then lock `lock` ticks before the
         // ship arrives with `finalLit` lit, so the last switch always leaves
         // time to cross over. The dark final half is the anchor.
-        const finalLit = this.rng() < 0.5 ? 'top' : 'bottom';
+        // Near a rail the bounds clamp can push the far half out of reach; the
+        // final dark half is then the near one
+        const reach = reachFor(this._free() / this.planSpeed);
+        const darkY = (lit) => (lit === 'top' ? center + gap / 4 : center - gap / 4);
+        let finalLit = this.rng() < 0.5 ? 'top' : 'bottom';
+        const other = finalLit === 'top' ? 'bottom' : 'top';
+        if (Math.abs(darkY(finalLit) - this.y) > reach &&
+            Math.abs(darkY(other) - this.y) < Math.abs(darkY(finalLit) - this.y)) finalLit = other;
         this._emit({
             type: 'laser', center, gap, finalLit,
             period: 70,                    // ticks between switches while approaching
             warn: 22,                      // flicker before a switch
             lock: 55                       // ticks before arrival when the state freezes
-        }, 40, finalLit === 'top' ? center + gap / 4 : center - gap / 4);
+        }, 40, darkY(finalLit));
         this.cursor += this.spacing + 20;
     }
 
     sweeper() {
-        // Wide gate: the arm sweeps 48% of it, leaving a safe band about as
-        // tall as a normal gap on the side away from the hub
-        const gap = this.gap + 100;
+        // Wide gate: the arm sweeps 45% of it, leaving a safe band a bit taller
+        // than a normal gap on the side away from the hub
+        const gap = this.gap + 140;
         const desiredSafe = this.y + this.rand(-50, 50);
         const reach = reachFor(this._free() / this.planSpeed);
         const safe = Math.max(this.y - reach, Math.min(this.y + reach, desiredSafe));
         const build = (pivot) => {
-            const safeOffset = gap * 0.24 * (pivot === 'top' ? 1 : -1);
+            const safeOffset = gap * 0.225 * (pivot === 'top' ? 1 : -1);
             const center = Math.max(MARGIN + gap / 2, Math.min(VIEW_H - MARGIN - gap / 2, safe - safeOffset));
             return { pivot, safeOffset, center, miss: Math.abs(center + safeOffset - this.y) - reach };
         };
@@ -203,7 +212,7 @@ export class CourseGenerator {
         })();
         this._emit({
             type: 'sweeper', center, gap, pivot,
-            len: gap * 0.48,
+            len: gap * 0.45,
             omega: this.rand(0.035, 0.05) * this.sign(),
             phase: this.rand(0, Math.PI * 2)
         }, PIPE_WIDTH, center + safeOffset);
@@ -211,14 +220,16 @@ export class CourseGenerator {
     }
 
     crusher() {
-        const gapMax = this.gap + 90;
-        const gapMin = Math.max(MIN_GAP, this.gap - 45);
+        // At its narrowest the crusher is only a little tighter than a pylon
+        // gap; it's thin enough to cross before the walls close much further
+        const gapMax = this.gap + 80;
+        const gapMin = Math.max(MIN_GAP, this.gap - 20);
         const center = this._place(this.y + this.rand(-60, 60), gapMax / 2);
         this._emit({
             type: 'crusher', center, gapMax, gapMin,
             omega: (Math.PI * 2) / this.rand(140, 180),
             phase: this.rand(0, Math.PI * 2)
-        }, 96, center);
+        }, 80, center);
         this.cursor += this.spacing + 40;
     }
 
