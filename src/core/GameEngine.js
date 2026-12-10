@@ -1,6 +1,16 @@
 /**
- * GameEngine - Core game loop and state management
- * Integrates all game systems and managers
+ * GameEngine - State machine, fixed-step simulation loop and rendering.
+ *
+ * States:
+ *   MENU     attract mode: an autopilot flies behind the menu
+ *   PLAYING  a run is live
+ *   PAUSED   simulation frozen
+ *   DYING    slow-motion crash before the results appear
+ *   GAMEOVER results on screen; tap/Space flies again
+ *
+ * The simulation always advances in fixed 60 Hz ticks; rendering
+ * interpolates between the last two ticks, so it is smooth on any refresh
+ * rate and deterministic for the Daily course.
  */
 
 import { Canvas } from './Canvas.js';
@@ -19,438 +29,589 @@ import { ScoreManager } from '../managers/ScoreManager.js';
 import { EffectsManager } from '../managers/EffectsManager.js';
 import { ShipManager } from '../managers/ShipManager.js';
 import { LeaderboardManager } from '../managers/LeaderboardManager.js';
-import { getLevelForScore, getLevelConfig } from '../config/LevelConfig.js';
+import { SettingsManager } from '../managers/SettingsManager.js';
+import { getLevelForScore, getLevelConfig, LEVEL_CONFIG } from '../config/LevelConfig.js';
+import {
+    VIEW_H, TICK_MS, MAX_FRAME_MS, DEATH_SLOWMO_MS, DEATH_TIME_SCALE, RETRY_ARM_MS, SPEED_BLEND
+} from '../config/GameConfig.js';
+import { PaletteFade, hexToRgb, escapeHtml } from '../utils/color.js';
 
-// Game States
 export const STATE = {
-    START: 0,
-    PLAYING: 1,
-    PAUSED: 2,
-    GAMEOVER: 3
+    MENU: 'menu',
+    PLAYING: 'playing',
+    PAUSED: 'paused',
+    DYING: 'dying',
+    GAMEOVER: 'gameover'
 };
 
-// Game Modes
 export const MODE = {
     NORMAL: 'normal',
     DAILY: 'daily'
 };
 
+function paletteFor(levelIdx) {
+    const c = getLevelConfig(levelIdx);
+    return { accent: c.color, bgTop: c.bgGradient[0], bgBottom: c.bgGradient[1] };
+}
+
 export class GameEngine {
     constructor(canvasId) {
-        // Core systems
         this.canvas = new Canvas(canvasId);
         this.ctx = this.canvas.ctx;
 
-        // Managers
-        this.audioManager = new AudioManager();
-        this.inputManager = new InputManager();
-        this.uiManager = new UIManager();
+        this.settings = new SettingsManager();
+        this.audio = new AudioManager(this.settings);
+        this.input = new InputManager();
         this.scoreManager = new ScoreManager();
-        this.effectsManager = new EffectsManager();
-        this.shipManager = new ShipManager();
-        this.leaderboardManager = new LeaderboardManager();
+        this.effects = new EffectsManager();
+        this.ships = new ShipManager();
+        this.leaderboard = new LeaderboardManager();
 
-        // Systems
-        this.particleSystem = new ParticleSystem();
-        this.backgroundSystem = new BackgroundSystem(this.canvas);
-        this.comboSystem = new ComboSystem();
-        this.dailyChallenge = new DailyChallenge();
-        this.ghostSystem = new GhostSystem();
+        this.particles = new ParticleSystem();
+        this.background = new BackgroundSystem(this.canvas);
+        this.combo = new ComboSystem();
+        this.daily = new DailyChallenge();
+        this.ghost = new GhostSystem();
 
-        // Entities
-        this.player = new Player(this.canvas);
-        this.obstacles = new ObstacleManager(this.canvas);
+        this.player = new Player();
+        this.obstacles = new ObstacleManager();
 
-        // State
-        this.currentState = STATE.START;
-        this.currentMode = MODE.NORMAL;
-        this.currentLevelIdx = 0;
-        this.animationFrameId = null;
-        this.lastTime = 0;
-        this.pauseTime = 0;
+        this.palette = new PaletteFade(paletteFor(0), 50);
 
-        // Apply initial ship
-        const currentShip = this.shipManager.getCurrentShip();
-        this.player.setShip(currentShip.id);
+        this.state = STATE.MENU;
+        this.mode = MODE.NORMAL;
+        this.levelIdx = 0;
+        this.speed = LEVEL_CONFIG[0].speed;
+        this.acc = 0;
+        this.last = performance.now();
+        this.ticks = 0;
+        this.deathAt = 0;
+        this.retryArmedAt = 0;
+        this.runUnlocks = [];
+        this.summary = null;
+        this.pendingSave = null;
+        this.attractCrashed = false;
 
-        // Setup callbacks
-        this._setupCallbacks();
-        this._setupEventListeners();
-
-        // Initial render
-        this._renderStartScreen();
-
-        // Initialize UI with ship and leaderboard data
-        this.uiManager.initShipSelector(this.shipManager, (shipId) => {
-            this.shipManager.selectShip(shipId);
-            this.player.setShip(shipId);
+        this.ui = new UIManager(this._handlers());
+        this.effects.shakeEnabled = this.settings.get('shake');
+        this.settings.onChange((key, value, all) => {
+            if (key === 'shake') this.effects.shakeEnabled = value;
+            this.ui.syncSettings(all);
         });
+        this.ui.syncSettings(this.settings.values);
 
-        this.uiManager.initDailyChallenge(this.dailyChallenge, () => {
-            this.startDaily();
-        });
+        this.player.setShip(this.ships.getCurrentShip().id);
 
-        // Fetch leaderboard
-        this.leaderboardManager.fetchLeaderboard().then(entries => {
-            this.uiManager.updateLeaderboard(entries);
-        });
+        this._setupInput();
+        this._setupEvents();
+
+        this._resetWorld(Math.random);
+        this.ui.showMenu(this._menuData());
+
+        this.leaderboard.fetchLeaderboard().then(() => this.ui.updateMenu(this._menuData()));
+
+        this._frame = this._frame.bind(this);
+        requestAnimationFrame(this._frame);
     }
 
-    /**
-     * Setup input and UI callbacks
-     * @private
-     */
-    _setupCallbacks() {
-        // Input handling
-        this.inputManager.setActionCallback((e) => {
-            if (this.currentState === STATE.START) {
-                this.start();
-            } else if (this.currentState === STATE.PLAYING) {
-                this.player.jump();
-                this.audioManager.playJump();
-            } else if (this.currentState === STATE.PAUSED) {
-                this.resume();
+    // ------------------------------------------------------------------
+    // Wiring
+    // ------------------------------------------------------------------
+
+    _handlers() {
+        return {
+            play: () => this.start(MODE.NORMAL),
+            daily: () => this.start(MODE.DAILY),
+            pause: () => this.pause(),
+            resume: () => this.resume(),
+            restart: () => this.start(this.mode),
+            menu: () => this.goToMenu(),
+            selectShip: (id) => this._selectShip(id),
+            toggleMute: () => {
+                this.audio.unlock();
+                this.settings.set('muted', !this.settings.get('muted'));
+            },
+            settingChange: (key, value) => {
+                this.audio.unlock();
+                this.settings.set(key, value);
+            },
+            saveName: (name) => {
+                const saved = this.leaderboard.setPlayerName(name);
+                this._refreshRanks();
+                return saved;
+            },
+            submitRunName: async (name) => {
+                this.leaderboard.setPlayerName(name);
+                const s = this.summary;
+                const result = await this.leaderboard.submitScore(s.score, s.levelIdx + 1);
+                this.ui.updateMenu(this._menuData());
+                return result;
+            },
+            refreshHangar: () => this._refreshHangar(),
+            refreshRanks: () => this._refreshRanks()
+        };
+    }
+
+    _setupInput() {
+        this.input.setActionCallback((source) => {
+            this.ui.markKeyboardUser(source === 'key');
+            this.audio.unlock();
+
+            switch (this.state) {
+                case STATE.MENU:
+                    if (!this.ui.topSheet()) this.start(MODE.NORMAL);
+                    break;
+                case STATE.PLAYING:
+                    this._thrust();
+                    break;
+                case STATE.PAUSED:
+                    if (this.ui.topSheet() === 'pause') this.resume();
+                    break;
+                case STATE.GAMEOVER:
+                    if (performance.now() >= this.retryArmedAt && !this.ui.isTyping()) {
+                        this.start(this.mode);
+                    }
+                    break;
             }
         });
 
-        // Pause handling
-        this.inputManager.setPauseCallback(() => {
-            if (this.currentState === STATE.PLAYING) {
+        this.input.setEscapeCallback(() => {
+            if (this.ui.isTyping()) {
+                document.activeElement.blur();
+                return;
+            }
+            const top = this.ui.topSheet();
+            if (this.state === STATE.PLAYING) {
                 this.pause();
-            } else if (this.currentState === STATE.PAUSED) {
-                this.resume();
+            } else if (this.state === STATE.PAUSED) {
+                if (top && top !== 'pause') this.ui.closeSheet();
+                else this.resume();
+            } else if (top) {
+                this.ui.closeSheet();
+            } else if (this.state === STATE.GAMEOVER) {
+                this.goToMenu();
             }
         });
 
-        // Retry button
-        this.uiManager.setRetryCallback(() => {
-            this.start();
+        this.input.setFocusLostCallback(() => {
+            if (this.state === STATE.PLAYING) this.pause();
         });
 
-        // Resume button
-        this.uiManager.setResumeCallback(() => {
-            this.resume();
-        });
+        // A touch pointerdown doesn't count as a user activation for audio
+        // (iOS Safari especially); pointerup/touchend do. Unlock on those too.
+        const unlockAudio = () => {
+            this.audio.unlock();
+            if (this.audio.unlocked) {
+                window.removeEventListener('pointerup', unlockAudio, true);
+                window.removeEventListener('touchend', unlockAudio, true);
+            }
+        };
+        window.addEventListener('pointerup', unlockAudio, true);
+        window.addEventListener('touchend', unlockAudio, true);
     }
 
-    /**
-     * Setup event bus listeners
-     * @private
-     */
-    _setupEventListeners() {
-        // Player jump particles
-        EventBus.on(Events.PLAYER_JUMP, (data) => {
-            this.particleSystem.createJumpBurst(data.x, data.y, data.color);
+    _setupEvents() {
+        EventBus.on(Events.PLAYER_JUMP, ({ x, y }) => {
+            this.particles.createJumpBurst(x, y, this.palette.css('accent'));
         });
 
-        // Player collision
-        EventBus.on(Events.PLAYER_COLLIDE, (data) => {
-            this.gameOver();
+        EventBus.on(Events.PLAYER_COLLIDE, () => {
+            if (this.state === STATE.PLAYING) this._crash();
+            else if (this.state === STATE.MENU) this.attractCrashed = true;
         });
 
-        // Score update
-        EventBus.on(Events.SCORE_UPDATE, (data) => {
-            this.scoreManager.addPoints(data.increment);
-            this.uiManager.updateScore(this.scoreManager.getScore());
-            this.audioManager.playScore();
+        EventBus.on(Events.SCORE_UPDATE, ({ increment }) => {
+            if (this.state !== STATE.PLAYING) return;
+            this.scoreManager.addPoints(increment);
+            this.ui.updateScore(this.scoreManager.getScore());
+            this.audio.playScore(this.combo.combo);
             this._checkLevelProgression();
         });
 
-        // Near-miss detection
+        EventBus.on(Events.PORTAL, ({ x, y1, y2 }) => {
+            this.particles.create(x, y1, 18, '#fb923c', 2.5, { decay: 1.3 });
+            this.particles.create(x, y2, 22, '#38bdf8', 3, { decay: 1.2 });
+            this.effects.flash('56,189,248', 0.12);
+            if (this.state === STATE.PLAYING) this.audio.playPortal();
+        });
+
         EventBus.on(Events.NEAR_MISS, (data) => {
-            const result = this.comboSystem.registerNearMiss(data);
-            if (result.combo > 0) {
-                this.audioManager.playCombo(result.multiplier);
-                this.uiManager.showCombo(result);
-                // Add bonus points
-                if (result.bonus > 0) {
-                    this.scoreManager.addPoints(result.bonus);
-                    this.uiManager.updateScore(this.scoreManager.getScore());
-                }
-            }
+            if (this.state !== STATE.PLAYING) return;
+            const result = this.combo.registerNearMiss(data);
+            this.scoreManager.addPoints(result.bonus);
+            this.ui.updateScore(this.scoreManager.getScore());
+            this.ui.comboHit(result);
+            this.audio.playNearMiss(result.multiplier);
+            this.particles.createNearMiss(data.x, data.y, this.palette.css('accent'));
+            this._checkLevelProgression();
         });
     }
 
-    /**
-     * Check and handle level progression
-     * @private
-     */
-    _checkLevelProgression() {
-        const newLevel = getLevelForScore(this.scoreManager.getScore());
+    // ------------------------------------------------------------------
+    // State transitions
+    // ------------------------------------------------------------------
 
-        if (newLevel !== this.currentLevelIdx) {
-            this.currentLevelIdx = newLevel;
+    start(mode = MODE.NORMAL) {
+        this.audio.unlock();
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
 
-            // Update all systems with new level
-            this.player.setLevel(newLevel);
-            this.obstacles.setLevel(newLevel);
-            this.backgroundSystem.setLevel(newLevel);
-
-            // Track max level for ship unlocks
-            this.shipManager.updateStats({ level: newLevel + 1 });
-
-            // Audio and visual feedback
-            this.audioManager.playLevelUp();
-            this.uiManager.updateLevel(newLevel);
-            this.uiManager.showLevelNotification(newLevel);
-            this.effectsManager.flashScreen();
-        }
-    }
-
-    /**
-     * Render initial start screen
-     * @private
-     */
-    _renderStartScreen() {
-        this.backgroundSystem.draw(this.ctx);
-        this.player.x = this.canvas.width * 0.15;
-        this.player.y = this.canvas.height / 2;
-        this.player.draw(this.ctx);
-    }
-
-    /**
-     * Start or restart the game in normal mode
-     */
-    start() {
-        this.currentMode = MODE.NORMAL;
-        this._startGame();
-    }
-
-    /**
-     * Start daily challenge mode
-     */
-    startDaily() {
-        this.currentMode = MODE.DAILY;
-        this.dailyChallenge.start();
-        this.obstacles.setDailyRNG(this.dailyChallenge);
-        this._startGame();
-    }
-
-    /**
-     * Internal game start logic
-     * @private
-     */
-    _startGame() {
-        // Cancel any existing loop
-        if (this.animationFrameId) {
-            cancelAnimationFrame(this.animationFrameId);
+        this.mode = mode;
+        let rng = Math.random;
+        if (mode === MODE.DAILY) {
+            rng = this.daily.start();
+            this.ghost.load(this.daily.dateKey);
+            this.ghost.start();
+        } else {
+            this.ghost.cancel();
         }
 
-        // Handle first audio interaction
-        this.audioManager.handleFirstInteraction();
-
-        // Reset state
-        this.currentState = STATE.PLAYING;
-        this.currentLevelIdx = 0;
-
-        // Reset managers
+        this._resetWorld(rng);
         this.scoreManager.reset();
-        this.comboSystem.reset();
-        this.effectsManager.clear();
+        this.combo.reset();
+        this.effects.clear();
+        this.particles.clear();
+        this.runUnlocks = [];
+        this.summary = null;
+        this.pendingSave = null;
 
-        // Reset systems
-        this.particleSystem.clear();
+        this.state = STATE.PLAYING;
+        this.input.captureKeys = true;
+        this.audio.duck(false);
 
-        // Reset entities
-        this.player.reset();
-        this.player.setLevel(0);
-        this.player.setShip(this.shipManager.getCurrentShip().id);
-        this.obstacles.reset();
-        this.obstacles.setLevel(0);
-        this.backgroundSystem.setLevel(0);
+        this.ui.showHUD({
+            daily: mode === MODE.DAILY,
+            ghostScore: mode === MODE.DAILY && this.ghost.hasGhost() ? this.ghost.bestScore : 0
+        });
+        this.ui.updateScore(0, false);
+        this.ui.updateSector(0, 0);
+        this.ui.hideSectorBanner();
 
-        // Start ghost recording and playback
-        this.ghostSystem.startRecording();
-        if (this.ghostSystem.hasGhost()) {
-            this.ghostSystem.startPlayback();
-        }
-
-        // Update UI
-        this.uiManager.showPlayingUI(this.currentMode);
-        this.uiManager.updateScore(0);
-        this.uiManager.updateLevel(0);
-
-        // Initial jump
-        this.player.jump();
-        this.audioManager.playJump();
-
-        // Start loop
-        this.lastTime = performance.now();
-        this.loop(this.lastTime);
+        this.acc = 0;
+        this.last = performance.now();
+        this._thrust();
     }
 
-    /**
-     * Pause the game
-     */
     pause() {
-        if (this.currentState !== STATE.PLAYING) return;
-
-        this.currentState = STATE.PAUSED;
-        this.pauseTime = performance.now();
-        this.uiManager.showPauseScreen();
-        EventBus.emit(Events.GAME_PAUSE);
+        if (this.state !== STATE.PLAYING) return;
+        this.state = STATE.PAUSED;
+        this.input.captureKeys = false;
+        this.audio.duck(true);
+        const cfg = getLevelConfig(this.levelIdx);
+        this.ui.showPause(`${this.mode === MODE.DAILY ? 'Daily run' : 'Run'} · score ${this.scoreManager.getScore()} · ${cfg.name}`);
     }
 
-    /**
-     * Resume from pause
-     */
     resume() {
-        if (this.currentState !== STATE.PAUSED) return;
-
-        this.currentState = STATE.PLAYING;
-        // Adjust lastTime to prevent physics jump
-        this.lastTime = performance.now();
-        this.uiManager.hidePauseScreen();
-        EventBus.emit(Events.GAME_RESUME);
-        this.loop(this.lastTime);
+        if (this.state !== STATE.PAUSED) return;
+        this.ui.hidePause();
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        this.state = STATE.PLAYING;
+        this.input.captureKeys = true;
+        this.audio.duck(false);
+        this.acc = 0;
+        this.last = performance.now();
     }
 
-    /**
-     * Handle game over
-     */
-    gameOver() {
-        if (this.currentState === STATE.GAMEOVER) return;
+    goToMenu() {
+        this.state = STATE.MENU;
+        this.input.captureKeys = false;
+        this.audio.duck(false);
+        this.ghost.cancel();
+        this.effects.clear();
+        this.particles.clear();
+        this.ui.hideGameOver();
+        this._resetWorld(Math.random);
+        this.ui.showMenu(this._menuData());
+    }
 
-        this.currentState = STATE.GAMEOVER;
+    _resetWorld(rng) {
+        this.levelIdx = 0;
+        this.speed = LEVEL_CONFIG[0].speed;
+        this.obstacles.setLevel(0);
+        this.background.setLevel(0);
+        this.palette.set(paletteFor(0));
+        this.ui.setAccent(LEVEL_CONFIG[0].color);
 
-        // Stop ghost recording
-        this.ghostSystem.stopRecording(this.scoreManager.getScore());
-        this.ghostSystem.stopPlayback();
+        this.player.setShip(this.ships.getCurrentShip().id);
+        this.player.reset();
+        this.obstacles.setRng(rng);
+        this.obstacles.reset();
+    }
 
-        // Clear daily RNG
-        this.obstacles.clearDailyRNG();
+    _thrust() {
+        this.player.jump();
+        this.audio.playJump();
+        if (navigator.vibrate && this.input.lastPointerType === 'touch') navigator.vibrate(8);
+    }
 
-        // Handle daily challenge completion
-        if (this.currentMode === MODE.DAILY) {
-            const result = this.dailyChallenge.end(this.scoreManager.getScore());
-            if (result.justCompleted) {
-                this.shipManager.updateStats({ dailyCompleted: true });
-                EventBus.emit(Events.DAILY_COMPLETE, result);
-            }
+    _checkLevelProgression() {
+        const score = this.scoreManager.getScore();
+        const newLevel = getLevelForScore(score);
+
+        if (newLevel > this.levelIdx) {
+            this.levelIdx = newLevel;
+            const cfg = getLevelConfig(newLevel);
+            this.obstacles.setLevel(newLevel);
+            this.background.setLevel(newLevel);
+            this.palette.set(paletteFor(newLevel));
+            this.ui.setAccent(cfg.color);
+
+            this.audio.playLevelUp();
+            this.ui.showSectorBanner(newLevel);
+            const { r, g, b } = hexToRgb(cfg.color);
+            this.effects.flash(`${r},${g},${b}`, 0.22);
+
+            this._announceUnlocks(this.ships.updateStats({ level: newLevel + 1 }));
         }
 
-        // Check high score
-        const isNewHighScore = this.scoreManager.checkHighScore();
-        this.shipManager.updateStats({ score: this.scoreManager.getScore() });
+        this.ui.updateSector(this.levelIdx, score);
+    }
 
-        // Audio and visual feedback
-        this.audioManager.playCollision();
-        this.effectsManager.shake(15, 25);
-
-        // Explosion particles
-        const config = getLevelConfig(this.currentLevelIdx);
-        this.particleSystem.createExplosion(this.player.x, this.player.y, config.color);
-
-        // High score celebration
-        if (isNewHighScore) {
-            this.audioManager.playHighScore();
-            this.effectsManager.celebrate(this.canvas.width / 2, this.canvas.height / 3);
-            EventBus.emit(Events.HIGH_SCORE, { score: this.scoreManager.getScore() });
-        }
-
-        // Show game over UI (after a brief delay for effects)
-        setTimeout(() => {
-            this.uiManager.showGameOver(
-                this.scoreManager.getScore(),
-                this.scoreManager.getHighScore(),
-                isNewHighScore,
-                this.comboSystem.getState(),
-                this.currentMode
+    _announceUnlocks(ships) {
+        for (const ship of ships) {
+            this.runUnlocks.push(ship);
+            this.audio.playUnlock();
+            this.ui.toast(
+                `<b>Ship unlocked</b>${escapeHtml(ship.name)}`,
+                (c) => this._drawShipPreview(c, ship, 0.9)
             );
+        }
+    }
 
-            // Submit to leaderboard if qualifies
-            if (this.leaderboardManager.qualifiesForLeaderboard(this.scoreManager.getScore())) {
-                this.uiManager.showNameInput(this.leaderboardManager, (submitted) => {
-                    if (submitted) {
-                        this.leaderboardManager.fetchLeaderboard().then(entries => {
-                            this.uiManager.updateLeaderboard(entries);
-                        });
-                    }
-                });
+    _crash() {
+        this.state = STATE.DYING;
+        this.deathAt = performance.now();
+
+        const score = this.scoreManager.getScore();
+        const accent = this.palette.css('accent');
+
+        this.audio.playCollision();
+        this.effects.shake(16, 28);
+        this.effects.flash('255,70,90', 0.32);
+        this.particles.createExplosion(this.player.x, this.player.y, accent);
+
+        let dailyResult = null;
+        if (this.mode === MODE.DAILY) {
+            dailyResult = this.daily.end(score);
+            this.ghost.stop(score);
+            if (dailyResult.justCompleted) {
+                this.runUnlocks.push(...this.ships.updateStats({ dailyCompleted: true }));
             }
-        }, 500);
+        }
+
+        const prevBest = this.scoreManager.getHighScore();
+        const isNewBest = this.scoreManager.checkHighScore();
+        this.runUnlocks.push(...this.ships.updateStats({ score, level: this.levelIdx + 1 }));
+
+        if (isNewBest && score > 0) {
+            setTimeout(() => this.audio.playHighScore(), 350);
+            this.effects.celebrate(this.canvas.width / 2, VIEW_H / 3);
+        }
+
+        // Leaderboard: auto-save once a pilot name exists, otherwise ask once
+        let askName = false;
+        if (this.leaderboard.qualifies(score)) {
+            if (this.leaderboard.getPlayerName()) {
+                this.pendingSave = this.leaderboard.submitScore(score, this.levelIdx + 1);
+            } else {
+                askName = true;
+            }
+        }
+
+        this.summary = {
+            score,
+            best: this.scoreManager.getHighScore(),
+            prevBest,
+            isNewBest,
+            levelIdx: this.levelIdx,
+            daily: this.mode === MODE.DAILY,
+            dailyResult,
+            dailyAttempts: this.daily.attempts,
+            combo: this.combo.getState(),
+            unlocks: [...new Map(this.runUnlocks.map(s => [s.id, s])).values()],
+            nextUnlock: this.ships.getNextUnlock(),
+            askName
+        };
     }
 
-    /**
-     * Main game loop
-     * @param {number} timestamp - Current timestamp
-     */
-    loop(timestamp) {
-        // Don't continue if paused or game over
-        if (this.currentState === STATE.PAUSED) return;
+    _showResults(now) {
+        this.state = STATE.GAMEOVER;
+        this.input.captureKeys = false;
+        this.retryArmedAt = now + RETRY_ARM_MS;
+        this.ui.showGameOver(this.summary, (c, ship, zoom) => this._drawShipPreview(c, ship, zoom));
+        setTimeout(() => {
+            if (this.state === STATE.GAMEOVER) this.ui.armRetryHint();
+        }, RETRY_ARM_MS);
+        this.pendingSave?.then(result => {
+            if (this.state === STATE.GAMEOVER) this.ui.showSaved(result);
+            this.ui.updateMenu(this._menuData());
+        });
+    }
 
-        // Calculate delta time (normalized to 60fps)
-        let dt = (timestamp - this.lastTime) / (1000 / 60);
-        if (dt > 4) dt = 4; // Cap to prevent physics explosion
-        if (dt < 0) dt = 0;
+    // ------------------------------------------------------------------
+    // Menu data, hangar, ranks
+    // ------------------------------------------------------------------
 
-        this.lastTime = timestamp;
+    _menuData() {
+        const ships = this.ships.getAllShips();
+        const top = this.leaderboard.getEntries()[0];
+        return {
+            best: this.scoreManager.getHighScore(),
+            shipName: this.ships.getCurrentShip().name,
+            daily: this.daily.getInfo(),
+            shipsUnlocked: ships.filter(s => s.isUnlocked).length,
+            shipsTotal: ships.length,
+            ranksLabel: top ? `#1 · ${top.score}` : 'Top 10'
+        };
+    }
 
-        // Clear canvas
-        this.canvas.clear();
+    _selectShip(id) {
+        if (!this.ships.selectShip(id)) return;
+        this.player.setShip(id);
+        if (this.ui.topSheet() === 'hangar') this._refreshHangar();
+        this.ui.updateMenu(this._menuData());
+    }
 
-        // Apply screen shake
-        this.ctx.save();
-        this.effectsManager.applyShake(this.ctx);
+    _refreshHangar() {
+        this.ui.renderHangar(this.ships.getAllShips(), (c, ship, zoom) => this._drawShipPreview(c, ship, zoom));
+    }
 
-        // Update effects
-        this.effectsManager.update(dt);
+    _refreshRanks() {
+        this.ui.renderRanks(this.leaderboard.getEntries(), {
+            playerName: this.leaderboard.getPlayerName(),
+            online: this.leaderboard.isOnline
+        });
+    }
 
-        // Update and render background
-        this.backgroundSystem.update(this.currentState === STATE.PLAYING);
-        this.backgroundSystem.draw(this.ctx);
+    /** Draw a ship into a DOM canvas at device resolution */
+    _drawShipPreview(canvas, ship, zoom = 1) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = canvas.clientWidth || 72;
+        const h = canvas.clientHeight || 48;
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.translate(w / 2 + 2 * zoom, h / 2);
+        ctx.scale(zoom, zoom);
+        ctx.shadowBlur = 16;
+        ctx.shadowColor = ship.colors?.accent || '#4ade80';
+        ship.draw(ctx, '#4ade80');
+        ctx.shadowBlur = 0;
+        ctx.globalAlpha = 1;
+    }
 
-        // Update game if playing
-        if (this.currentState === STATE.PLAYING) {
-            this.player.update(dt);
-            this.obstacles.update(dt, this.player.getHitbox(), this.player.x);
-            this.comboSystem.update(timestamp);
+    // ------------------------------------------------------------------
+    // Loop
+    // ------------------------------------------------------------------
 
-            // Record ghost position
-            const state = this.player.getState();
-            this.ghostSystem.recordPosition(state.x, state.y, state.rotation);
+    _frame(now) {
+        requestAnimationFrame(this._frame);
+
+        let elapsed = now - this.last;
+        this.last = now;
+        if (elapsed > MAX_FRAME_MS || elapsed < 0) elapsed = TICK_MS;
+
+        if (this.state === STATE.DYING && now - this.deathAt >= DEATH_SLOWMO_MS) {
+            this._showResults(now);
         }
 
-        // Render obstacles
-        this.obstacles.draw(this.ctx);
-
-        // Render ghost
-        if (this.ghostSystem.isPlaying) {
-            const ghostPos = this.ghostSystem.getGhostPosition();
-            this.ghostSystem.draw(this.ctx, ghostPos);
+        if (this.state !== STATE.PAUSED) {
+            this.acc += elapsed * (this.state === STATE.DYING ? DEATH_TIME_SCALE : 1);
+            let steps = 0;
+            while (this.acc >= TICK_MS) {
+                this._step();
+                this.acc -= TICK_MS;
+                if (++steps >= 8) { this.acc = 0; break; }
+            }
         }
 
-        // Render particles
-        this.particleSystem.updateAndDraw(this.ctx);
+        this._render(this.state === STATE.PAUSED ? 1 : this.acc / TICK_MS);
 
-        // Render player (unless game over)
-        if (this.currentState !== STATE.GAMEOVER) {
-            this.player.draw(this.ctx);
-        }
-
-        // Render confetti (on top of everything)
-        this.effectsManager.drawConfetti(this.ctx);
-
-        // Reset shake
-        this.ctx.restore();
-
-        // Continue loop if playing or effects still active
-        if (this.currentState === STATE.PLAYING ||
-            (this.currentState === STATE.GAMEOVER &&
-                (this.particleSystem.hasActiveParticles() || this.effectsManager.hasActiveEffects()))) {
-            this.animationFrameId = requestAnimationFrame((ts) => this.loop(ts));
+        if (this.state === STATE.PLAYING) {
+            this.ui.updateComboMeter(this.combo.getWindow());
         }
     }
 
-    /**
-     * Cleanup resources
-     */
+    _step() {
+        this.ticks++;
+        this.palette.tick();
+
+        const alive = this.state === STATE.PLAYING || this.state === STATE.MENU;
+        const worldMoving = alive || this.state === STATE.DYING;
+        // Sector speed-ups ease in over a few seconds instead of snapping
+        if (worldMoving) {
+            this.speed += (getLevelConfig(this.levelIdx).speed - this.speed) * SPEED_BLEND;
+        }
+        const speed = this.speed;
+
+        if (this.state === STATE.MENU) this._autopilot();
+
+        if (alive) this.player.update(speed, this.obstacles.gravityAt(this.player.x));
+        if (worldMoving) this.obstacles.update(alive ? this.player : null, speed);
+
+        if (this.state === STATE.PLAYING) {
+            this.combo.update();
+            if (this.mode === MODE.DAILY) {
+                this.ghost.record(this.player.y, this.player.rotation);
+                this.ghost.update();
+            }
+        }
+
+        this.background.update(worldMoving ? speed : 0);
+        this.particles.update();
+        this.effects.update();
+
+        if (this.attractCrashed) {
+            this.attractCrashed = false;
+            this.particles.createExplosion(this.player.x, this.player.y, this.palette.css('accent'));
+            this.player.reset();
+            this.obstacles.reset();
+        }
+    }
+
+    /** Simple autopilot for the menu's attract mode */
+    _autopilot() {
+        const next = this.obstacles.nextTarget(this.player.x);
+        const target = next && next.x < this.player.x + 420 ? next.y + 18 : VIEW_H * 0.55;
+        if (this.player.y > target && this.player.velocity > -2) {
+            this.player.jump();
+        }
+    }
+
+    _render(alpha) {
+        const ctx = this.ctx;
+        const c = this.canvas;
+        const worldAlpha = this.state === STATE.GAMEOVER ? 1 : alpha;
+
+        c.screenSpace();
+        this.background.drawScreen(ctx, this.palette);
+
+        c.worldSpace(this.effects.shakeX, this.effects.shakeY);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, c.width, VIEW_H);
+        ctx.clip();
+
+        this.background.drawField(ctx, this.palette);
+        const pulse = 0.5 + Math.sin(this.ticks * 0.12) * 0.5;
+        this.obstacles.draw(ctx, worldAlpha, this.palette, pulse);
+        if (this.mode === MODE.DAILY && this.state === STATE.PLAYING) this.ghost.draw(ctx, alpha);
+        this.particles.draw(ctx);
+        if (this.state !== STATE.DYING && this.state !== STATE.GAMEOVER) {
+            this.player.draw(ctx, worldAlpha, this.palette.css('accent'));
+        }
+        ctx.restore();
+
+        this.background.drawRails(ctx, this.palette);
+        this.effects.drawConfetti(ctx);
+
+        c.screenSpace();
+        this.effects.drawFlash(ctx, c.cssW, c.cssH);
+    }
+
     destroy() {
-        if (this.animationFrameId) {
-            cancelAnimationFrame(this.animationFrameId);
-        }
         this.canvas.destroy();
-        this.inputManager.destroy();
+        this.input.destroy();
         EventBus.clear();
     }
 }

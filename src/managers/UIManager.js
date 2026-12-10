@@ -1,571 +1,549 @@
 /**
- * UIManager - Screen, HUD, and modal management
- * Handles all UI states including ship selection, leaderboard, and combos
+ * UIManager - Menu, sheets (hangar, ranks, settings, pause, results), HUD,
+ * toasts and the share card. Holds no game state of its own: GameEngine
+ * pushes data in and receives intents through `handlers`.
  */
 
-import { getLevelConfig } from '../config/LevelConfig.js';
+import { getLevelConfig, LEVEL_CONFIG, LEVEL_THRESHOLDS } from '../config/LevelConfig.js';
+import { escapeHtml } from '../utils/color.js';
+
+const $ = (id) => document.getElementById(id);
+const pad2 = (n) => String(n).padStart(2, '0');
 
 export class UIManager {
-    constructor() {
-        // Cache DOM elements
-        this.elements = {
-            startScreen: document.getElementById('startScreen'),
-            gameOverScreen: document.getElementById('gameOverScreen'),
-            pauseScreen: document.getElementById('pauseScreen'),
-            hud: document.getElementById('hud'),
-            scoreDisplay: document.getElementById('scoreDisplay'),
-            levelDisplay: document.getElementById('levelDisplay'),
-            levelNotif: document.getElementById('levelNotif'),
-            levelTitle: document.getElementById('levelTitle'),
-            finalScore: document.getElementById('finalScore'),
-            bestScore: document.getElementById('bestScore'),
-            retryBtn: document.getElementById('retryBtn'),
-            resumeBtn: document.getElementById('resumeBtn'),
-            comboDisplay: document.getElementById('comboDisplay'),
-            comboText: document.getElementById('comboText'),
-            shipSelector: document.getElementById('shipSelector'),
-            shipGrid: document.getElementById('shipGrid'),
-            dailyBtn: document.getElementById('dailyBtn'),
-            dailyInfo: document.getElementById('dailyInfo'),
-            leaderboardList: document.getElementById('leaderboardList'),
-            nameInput: document.getElementById('nameInput'),
-            nameModal: document.getElementById('nameModal'),
-            newHighScore: document.getElementById('newHighScore'),
-            modeIndicator: document.getElementById('modeIndicator'),
-            ghostIndicator: document.getElementById('ghostIndicator')
+    /**
+     * @param {Object} handlers - { play, daily, resume, restart, menu, selectShip,
+     *                              saveName, settingChange, toggleMute }
+     */
+    constructor(handlers) {
+        this.h = handlers;
+        this.sheetStack = [];
+        this.lastSummary = null;
+        this._bannerTimer = null;
+        this._lastCombo = 0;
+
+        this.el = {
+            menu: $('menu'), hud: $('hud'), score: $('score'),
+            sectorLabel: $('sectorLabel'), sectorBar: $('sectorBar'), sectorNext: $('sectorNext'),
+            combo: $('combo'), comboCount: $('comboCount'), comboBonus: $('comboBonus'), comboMeter: $('comboMeter'),
+            banner: $('sectorBanner'), bannerEyebrow: $('sectorEyebrow'), bannerName: $('sectorName'),
+            toasts: $('toasts'),
+            pauseBtn: $('pauseBtn'), muteBtn: $('muteBtn'), settingsBtn: $('settingsBtn'),
+            dailyBadge: $('dailyBadge'), ghostBadge: $('ghostBadge'), ghostText: $('ghostText'),
+            menuBest: $('menuBest'), menuShip: $('menuShip'),
+            dailyBtn: $('dailyBtn'), dailyInfo: $('dailyInfo'), hangarInfo: $('hangarInfo'), ranksInfo: $('ranksInfo'),
+            shipGrid: $('shipGrid'), hangarCount: $('hangarCount'),
+            rankList: $('rankList'), ranksMode: $('ranksMode'), pilotForm: $('pilotForm'), pilotInput: $('pilotInput'),
+            musicRange: $('musicRange'), sfxRange: $('sfxRange'), muteToggle: $('muteToggle'), shakeToggle: $('shakeToggle'),
+            pauseInfo: $('pauseInfo'),
+            gameover: $('gameover'), goEyebrow: $('goEyebrow'), goScore: $('goScore'), goVerdict: $('goVerdict'),
+            goBest: $('goBest'), goNear: $('goNear'), goCombo: $('goCombo'), goBonus: $('goBonus'),
+            goUnlocks: $('goUnlocks'), goNext: $('goNext'), goNextName: $('goNextName'), goNextText: $('goNextText'), goNextBar: $('goNextBar'),
+            nameForm: $('nameForm'), nameInput: $('nameInput'), goSaved: $('goSaved'),
+            retryHint: $('retryHint'), shareBtn: $('shareBtn')
         };
 
-        this.onRetry = null;
-        this.onResume = null;
-        this.comboTimeout = null;
-        this._lastScore = 0;
-        this._lastHighScore = 0;
-
-        this._bindButtons();
+        this._bind();
     }
 
-    /**
-     * Bind button event listeners
-     * @private
-     */
-    _bindButtons() {
-        // Retry button
-        if (this.elements.retryBtn) {
-            const handleRetry = (e) => {
-                e.stopPropagation();
-                if (this.onRetry) this.onRetry();
-            };
-            this.elements.retryBtn.addEventListener('click', handleRetry);
-            this.elements.retryBtn.addEventListener('touchstart', handleRetry);
-        }
+    _bind() {
+        const on = (id, fn) => $(id)?.addEventListener('click', (e) => { e.stopPropagation(); fn(e); });
 
-        // Resume button
-        if (this.elements.resumeBtn) {
-            const handleResume = (e) => {
-                e.stopPropagation();
-                if (this.onResume) this.onResume();
-            };
-            this.elements.resumeBtn.addEventListener('click', handleResume);
-            this.elements.resumeBtn.addEventListener('touchstart', handleResume);
-        }
+        on('playBtn', () => this.h.play());
+        on('dailyBtn', () => this.h.daily());
+        on('hangarBtn', () => this.openSheet('hangar'));
+        on('ranksBtn', () => this.openSheet('ranks'));
+        on('settingsBtn', () => this.openSheet('settings'));
+        on('pauseSettingsBtn', () => this.openSheet('settings'));
+        on('pauseBtn', () => this.h.pause());
+        on('muteBtn', () => this.h.toggleMute());
+        on('resumeBtn', () => this.h.resume());
+        on('restartBtn', () => this.h.restart());
+        on('pauseMenuBtn', () => this.h.menu());
+        on('retryBtn', () => this.h.restart());
+        on('menuBtn', () => this.h.menu());
+        on('shareBtn', () => this._share());
 
-        // Share button
-        const shareBtn = document.getElementById('shareBtn');
-        if (shareBtn) {
-            shareBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                this._share(shareBtn);
-            });
-        }
+        document.querySelectorAll('[data-close]').forEach(btn =>
+            btn.addEventListener('click', (e) => { e.stopPropagation(); this.closeSheet(); }));
 
-        // Show Upcurious link on start/game over screens
-        const upcuriousLink = document.getElementById('upcuriousLink');
-        if (upcuriousLink) {
-            upcuriousLink.classList.remove('hidden');
-        }
+        this.el.pilotForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            const name = this.h.saveName(this.el.pilotInput.value);
+            this.el.pilotInput.value = name;
+            this.el.pilotInput.blur();
+        });
+
+        this.el.nameForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const value = this.el.nameInput.value.trim();
+            if (!value) { this.el.nameInput.focus(); return; }
+            this.el.nameInput.blur();
+            const result = await this.h.submitRunName(value);
+            this.el.nameForm.hidden = true;
+            this.showSaved(result);
+        });
+
+        this.el.musicRange.addEventListener('input', (e) => this.h.settingChange('music', parseFloat(e.target.value)));
+        this.el.sfxRange.addEventListener('input', (e) => this.h.settingChange('sfx', parseFloat(e.target.value)));
+        this.el.muteToggle.addEventListener('change', (e) => this.h.settingChange('muted', e.target.checked));
+        this.el.shakeToggle.addEventListener('change', (e) => this.h.settingChange('shake', e.target.checked));
     }
 
-    /**
-     * Set retry callback
-     * @param {Function} callback
-     */
-    setRetryCallback(callback) {
-        this.onRetry = callback;
+    // ---------- Global chrome ----------
+
+    setAccent(hex) {
+        document.documentElement.style.setProperty('--accent', hex);
     }
 
-    /**
-     * Set resume callback
-     * @param {Function} callback
-     */
-    setResumeCallback(callback) {
-        this.onResume = callback;
+    setPlaying(playing) {
+        document.body.classList.toggle('playing', playing);
+        this.el.pauseBtn.hidden = !playing;
     }
 
-    /**
-     * Initialize ship selector
-     * @param {ShipManager} shipManager
-     * @param {Function} onSelect
-     */
-    initShipSelector(shipManager, onSelect) {
-        if (!this.elements.shipGrid) return;
+    syncSettings(values) {
+        this.el.musicRange.value = values.music;
+        this.el.sfxRange.value = values.sfx;
+        this.el.muteToggle.checked = values.muted;
+        this.el.shakeToggle.checked = values.shake;
+        this.el.muteBtn.setAttribute('aria-pressed', String(values.muted));
+        this.el.muteBtn.setAttribute('aria-label', values.muted ? 'Unmute sound' : 'Mute sound');
+    }
 
-        const ships = shipManager.getAllShips();
-        this.elements.shipGrid.innerHTML = '';
+    // ---------- Sheets ----------
 
-        ships.forEach(ship => {
-            const shipEl = document.createElement('div');
-            shipEl.className = `ship-option ${ship.isUnlocked ? '' : 'locked'} ${ship.isSelected ? 'selected' : ''}`;
-            shipEl.dataset.shipId = ship.id;
+    openSheet(id) {
+        const top = this.sheetStack[this.sheetStack.length - 1];
+        if (top === id) return;
+        if (top) $(top).hidden = true;
+        this.sheetStack.push(id);
+        $(id).hidden = false; // visible first so preview canvases have a size
+        if (id === 'hangar') this.h.refreshHangar();
+        if (id === 'ranks') this.h.refreshRanks();
+        this._focusFirst($(id));
+    }
 
-            shipEl.innerHTML = `
-                <div class="ship-preview" id="preview-${ship.id}"></div>
-                <div class="ship-name">${ship.name}</div>
-                ${ship.isUnlocked ? '' : `<div class="ship-lock">🔒 ${ship.unlockCondition?.label || ''}</div>`}
-            `;
+    closeSheet() {
+        const id = this.sheetStack.pop();
+        if (id) $(id).hidden = true;
+        const prev = this.sheetStack[this.sheetStack.length - 1];
+        if (prev) {
+            $(prev).hidden = false;
+            this._focusFirst($(prev));
+        } else {
+            this.h.sheetsClosed?.();
+        }
+        return id;
+    }
+
+    closeAllSheets() {
+        while (this.sheetStack.length) $(this.sheetStack.pop()).hidden = true;
+    }
+
+    topSheet() {
+        return this.sheetStack[this.sheetStack.length - 1] || null;
+    }
+
+    _focusFirst(root) {
+        // Only move focus for keyboard users; avoids popping mobile keyboards
+        if (!this._keyboardUser) return;
+        const target = root.querySelector('.btn-primary, button');
+        target?.focus({ preventScroll: true });
+    }
+
+    markKeyboardUser(isKeyboard) {
+        this._keyboardUser = isKeyboard;
+    }
+
+    // ---------- Menu ----------
+
+    showMenu(data) {
+        this.closeAllSheets();
+        this.setPlaying(false);
+        this.el.hud.hidden = true;
+        this.el.dailyBadge.hidden = true;
+        this.el.ghostBadge.hidden = true;
+        this.el.menu.hidden = false;
+        this.el.menu.classList.remove('leaving');
+        this.updateMenu(data);
+        if (this._keyboardUser) $('playBtn').focus({ preventScroll: true });
+    }
+
+    updateMenu({ best, shipName, daily, shipsUnlocked, shipsTotal, ranksLabel }) {
+        this.el.menuBest.textContent = best;
+        this.el.menuShip.textContent = shipName;
+        this.el.dailyInfo.textContent = daily.best > 0
+            ? `${daily.label} · best ${daily.best}`
+            : `${daily.label} · ${daily.hoursLeft}h left`;
+        this.el.dailyBtn.classList.toggle('done', daily.completed);
+        this.el.dailyBtn.setAttribute('aria-label',
+            `Daily run, ${daily.label}${daily.best ? `, best ${daily.best}` : ''}${daily.completed ? ', cleared' : ''}`);
+        this.el.hangarInfo.textContent = `${shipsUnlocked} / ${shipsTotal} ships`;
+        this.el.ranksInfo.textContent = ranksLabel;
+    }
+
+    hideMenu() {
+        this.el.menu.hidden = true;
+    }
+
+    // ---------- Hangar ----------
+
+    renderHangar(ships, drawPreview) {
+        const unlocked = ships.filter(s => s.isUnlocked).length;
+        this.el.hangarCount.textContent = `${unlocked} / ${ships.length}`;
+        this.el.shipGrid.innerHTML = '';
+
+        for (const ship of ships) {
+            const card = document.createElement('button');
+            card.type = 'button';
+            card.className = `ship-card${ship.isUnlocked ? '' : ' locked'}${ship.isSelected ? ' selected' : ''}`;
+            card.setAttribute('aria-pressed', String(ship.isSelected));
+            if (!ship.isUnlocked) card.setAttribute('aria-disabled', 'true');
+
+            const canvas = document.createElement('canvas');
+            card.appendChild(canvas);
+
+            const badge = ship.isSelected
+                ? '<span class="badge"><svg class="icon"><use href="#i-check"/></svg>Equipped</span>'
+                : ship.isUnlocked ? '' : '<span class="badge"><svg class="icon"><use href="#i-lock"/></svg>Locked</span>';
+
+            card.insertAdjacentHTML('beforeend', `
+                ${badge}
+                <span class="ship-name">${escapeHtml(ship.name)}</span>
+                ${ship.isUnlocked
+                    ? `<span class="ship-desc">${escapeHtml(ship.description)}</span>`
+                    : `<span class="lock-text">${escapeHtml(ship.unlockCondition.label)}</span>
+                       <div class="bar"><div style="width:${Math.round(ship.progress.value * 100)}%"></div></div>
+                       <span class="ship-desc">${escapeHtml(ship.progress.text)}</span>`}
+            `);
 
             if (ship.isUnlocked) {
-                shipEl.addEventListener('click', () => {
-                    // Remove selected from all
-                    this.elements.shipGrid.querySelectorAll('.ship-option').forEach(el => {
-                        el.classList.remove('selected');
-                    });
-                    shipEl.classList.add('selected');
-                    onSelect(ship.id);
+                card.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    this.h.selectShip(ship.id);
                 });
             }
 
-            this.elements.shipGrid.appendChild(shipEl);
-
-            // Draw ship preview
-            this._drawShipPreview(ship, `preview-${ship.id}`);
-        });
-    }
-
-    /**
-     * Draw ship preview in a container
-     * @private
-     */
-    _drawShipPreview(ship, containerId) {
-        const container = document.getElementById(containerId);
-        if (!container) return;
-
-        const canvas = document.createElement('canvas');
-        canvas.width = 60;
-        canvas.height = 40;
-        container.appendChild(canvas);
-
-        const ctx = canvas.getContext('2d');
-        ctx.translate(35, 20);
-        ctx.scale(0.8, 0.8);
-
-        if (ship.draw && typeof ship.draw === 'function') {
-            ship.draw(ctx, '#4ade80');
+            this.el.shipGrid.appendChild(card);
+            drawPreview(canvas, ship, 1.6);
         }
     }
 
-    /**
-     * Initialize daily challenge button
-     * @param {DailyChallenge} dailyChallenge
-     * @param {Function} onStart
-     */
-    initDailyChallenge(dailyChallenge, onStart) {
-        if (!this.elements.dailyBtn) return;
+    // ---------- Ranks ----------
 
-        const info = dailyChallenge.getInfo();
+    renderRanks(entries, { playerName, online }) {
+        this.el.ranksMode.textContent = online ? 'Global' : 'This device';
+        this.el.pilotInput.value = playerName || '';
 
-        if (this.elements.dailyInfo) {
-            this.elements.dailyInfo.innerHTML = `
-                <span class="daily-date">${info.date}</span>
-                ${info.todaysBest > 0 ? `<span class="daily-best">Best: ${info.todaysBest}</span>` : ''}
-                ${info.completed ? '<span class="daily-complete">✓</span>' : ''}
-            `;
-        }
-
-        this.elements.dailyBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            onStart();
-        });
-    }
-
-    /**
-     * Show start screen
-     */
-    showStartScreen() {
-        this.elements.startScreen?.classList.remove('hidden');
-        this.elements.gameOverScreen?.classList.add('hidden');
-        this.elements.pauseScreen?.classList.add('hidden');
-        this.elements.hud?.classList.add('hidden');
-    }
-
-    /**
-     * Show game playing UI
-     * @param {string} mode - Game mode ('normal' or 'daily')
-     */
-    showPlayingUI(mode = 'normal') {
-        this.elements.startScreen?.classList.add('hidden');
-        this.elements.gameOverScreen?.classList.add('hidden');
-        this.elements.pauseScreen?.classList.add('hidden');
-        this.elements.hud?.classList.remove('hidden');
-
-        // Show mode indicator for daily challenge
-        if (this.elements.modeIndicator) {
-            if (mode === 'daily') {
-                this.elements.modeIndicator.textContent = '🎯 DAILY CHALLENGE';
-                this.elements.modeIndicator.classList.remove('hidden');
-            } else {
-                this.elements.modeIndicator.classList.add('hidden');
-            }
-        }
-    }
-
-    /**
-     * Show pause screen
-     */
-    showPauseScreen() {
-        this.elements.pauseScreen?.classList.remove('hidden');
-    }
-
-    /**
-     * Hide pause screen
-     */
-    hidePauseScreen() {
-        this.elements.pauseScreen?.classList.add('hidden');
-    }
-
-    /**
-     * Show game over screen
-     * @param {number} score - Final score
-     * @param {number} highScore - High score
-     * @param {boolean} isNewHighScore - Whether this is a new high score
-     * @param {Object} comboState - Combo system state
-     * @param {string} mode - Game mode
-     */
-    showGameOver(score, highScore, isNewHighScore = false, comboState = null, mode = 'normal') {
-        this._lastScore = score;
-        this._lastHighScore = highScore;
-
-        this.elements.hud?.classList.add('hidden');
-        this.elements.gameOverScreen?.classList.remove('hidden');
-
-        if (this.elements.finalScore) {
-            this.elements.finalScore.innerText = score;
-        }
-        if (this.elements.bestScore) {
-            this.elements.bestScore.innerText = highScore;
-        }
-
-        // New high score indicator
-        if (this.elements.newHighScore) {
-            if (isNewHighScore) {
-                this.elements.newHighScore.classList.remove('hidden');
-                this.elements.newHighScore.classList.add('celebration');
-            } else {
-                this.elements.newHighScore.classList.add('hidden');
-            }
-        }
-
-        // Show combo stats if available
-        if (comboState && comboState.maxCombo > 0) {
-            const comboStats = document.getElementById('comboStats');
-            if (comboStats) {
-                comboStats.innerHTML = `
-                    <div class="stat">
-                        <span class="stat-label">Max Combo</span>
-                        <span class="stat-value">${comboState.maxCombo}x</span>
-                    </div>
-                    <div class="stat">
-                        <span class="stat-label">Bonus Points</span>
-                        <span class="stat-value">+${comboState.bonusPoints}</span>
-                    </div>
-                `;
-                comboStats.classList.remove('hidden');
-            }
-        }
-    }
-
-    /**
-     * Show name input modal for leaderboard
-     * @param {LeaderboardManager} leaderboardManager
-     * @param {Function} onSubmit
-     */
-    showNameInput(leaderboardManager, onSubmit) {
-        if (!this.elements.nameModal) return;
-
-        const existingName = leaderboardManager.getPlayerName();
-        if (this.elements.nameInput) {
-            this.elements.nameInput.value = existingName;
-        }
-
-        this.elements.nameModal.classList.remove('hidden');
-
-        const submitBtn = document.getElementById('submitScoreBtn');
-        if (submitBtn) {
-            submitBtn.onclick = async () => {
-                const name = this.elements.nameInput?.value.trim();
-                if (name) {
-                    leaderboardManager.setPlayerName(name);
-                    await leaderboardManager.submitScore(
-                        parseInt(this.elements.finalScore?.innerText || '0'),
-                        1
-                    );
-                    this.elements.nameModal?.classList.add('hidden');
-                    onSubmit(true);
-                }
-            };
-        }
-
-        const skipBtn = document.getElementById('skipScoreBtn');
-        if (skipBtn) {
-            skipBtn.onclick = () => {
-                this.elements.nameModal?.classList.add('hidden');
-                onSubmit(false);
-            };
-        }
-    }
-
-    /**
-     * Update leaderboard display
-     * @param {Array} entries
-     */
-    updateLeaderboard(entries) {
-        if (!this.elements.leaderboardList) return;
-
-        if (!entries || entries.length === 0) {
-            this.elements.leaderboardList.innerHTML = '<div class="no-scores">No scores yet!</div>';
+        if (!entries.length) {
+            this.el.rankList.innerHTML = '<li class="empty">No runs yet. Score a point to get on the board.</li>';
             return;
         }
 
-        this.elements.leaderboardList.innerHTML = entries.map((entry, i) => `
-            <div class="leaderboard-entry ${entry.isPlayer ? 'player' : ''}">
-                <span class="rank">${i + 1}</span>
-                <span class="name">${entry.name}</span>
-                <span class="score">${entry.score}</span>
-            </div>
+        this.el.rankList.innerHTML = entries.map(e => `
+            <li class="${e.isPlayer ? 'me' : ''}">
+                <span class="rank">${pad2(e.rank)}</span>
+                <span class="name">${escapeHtml(e.name)}</span>
+                <span class="sector">${escapeHtml(getLevelConfig(Math.max(0, e.level - 1)).name)}</span>
+                <span class="score">${Number(e.score) || 0}</span>
+            </li>
         `).join('');
     }
 
-    /**
-     * Update score display
-     * @param {number} score - Current score
-     */
-    updateScore(score) {
-        if (this.elements.scoreDisplay) {
-            this.elements.scoreDisplay.innerText = score;
-            this.elements.scoreDisplay.style.transform = "scale(1.3)";
-            setTimeout(() => {
-                this.elements.scoreDisplay.style.transform = "scale(1)";
-            }, 150);
+    // ---------- HUD ----------
+
+    showHUD({ daily, ghostScore }) {
+        this.hideMenu();
+        this.closeAllSheets();
+        this.el.gameover.hidden = true;
+        this.setPlaying(true);
+        this.el.hud.hidden = false;
+        this.el.combo.hidden = true;
+        this.el.dailyBadge.hidden = !daily;
+        this.el.ghostBadge.hidden = !ghostScore;
+        if (ghostScore) this.el.ghostText.textContent = `Ghost ${ghostScore}`;
+        this.el.score.textContent = '0';
+        this._lastCombo = 0;
+    }
+
+    updateScore(score, bump = true) {
+        this.el.score.textContent = score;
+        if (bump) {
+            this.el.score.classList.remove('bump');
+            void this.el.score.offsetWidth;
+            this.el.score.classList.add('bump');
         }
     }
 
-    /**
-     * Update level display
-     * @param {number} levelIdx - Current level index
-     */
-    updateLevel(levelIdx) {
-        const config = getLevelConfig(levelIdx);
+    updateSector(levelIdx, score) {
+        const cfg = getLevelConfig(levelIdx);
+        this.el.sectorLabel.textContent = `${pad2(cfg.id)} · ${cfg.name}`;
 
-        if (this.elements.levelDisplay) {
-            this.elements.levelDisplay.innerText = `${config.id} // ${config.name}`;
-            this.elements.levelDisplay.style.color = config.color;
+        const prev = levelIdx === 0 ? 0 : LEVEL_THRESHOLDS[levelIdx - 1].minScore;
+        const next = LEVEL_THRESHOLDS[levelIdx];
+        if (next) {
+            const pct = Math.max(0, Math.min(1, (score - prev) / (next.minScore - prev)));
+            this.el.sectorBar.style.width = `${pct * 100}%`;
+            this.el.sectorNext.textContent = `${LEVEL_CONFIG[next.level].name} at ${next.minScore}`;
+        } else {
+            this.el.sectorBar.style.width = '100%';
+            this.el.sectorNext.textContent = 'Final sector';
         }
     }
 
-    /**
-     * Show level transition notification
-     * @param {number} levelIdx - New level index
-     */
-    showLevelNotification(levelIdx) {
-        const config = getLevelConfig(levelIdx);
-
-        if (this.elements.levelTitle) {
-            this.elements.levelTitle.innerText = config.name;
-            this.elements.levelTitle.style.color = config.color;
-            this.elements.levelTitle.style.textShadow = `0 0 25px ${config.color}`;
-        }
-
-        if (this.elements.levelNotif) {
-            this.elements.levelNotif.style.opacity = '1';
-            this.elements.levelNotif.style.transform = 'scale(1.1)';
-
-            setTimeout(() => {
-                this.elements.levelNotif.style.opacity = '0';
-                this.elements.levelNotif.style.transform = 'scale(1)';
-            }, 2000);
-        }
+    showSectorBanner(levelIdx) {
+        const cfg = getLevelConfig(levelIdx);
+        this.el.bannerEyebrow.textContent = `Entering sector ${pad2(cfg.id)}`;
+        this.el.bannerName.textContent = cfg.name;
+        $('sectorTip').innerHTML = `<b>${escapeHtml(cfg.mechanic)}</b> · ${escapeHtml(cfg.tip)}`;
+        this.el.banner.classList.add('show');
+        clearTimeout(this._bannerTimer);
+        this._bannerTimer = setTimeout(() => this.el.banner.classList.remove('show'), 2600);
     }
 
-    /**
-     * Show combo notification
-     * @param {Object} comboData
-     */
-    showCombo(comboData) {
-        if (!this.elements.comboDisplay) return;
-
-        // Clear existing timeout
-        if (this.comboTimeout) {
-            clearTimeout(this.comboTimeout);
-        }
-
-        const multiplierText = comboData.multiplier > 1 ? `${comboData.multiplier}x` : '';
-
-        if (this.elements.comboText) {
-            this.elements.comboText.innerHTML = `
-                <span class="combo-count">${comboData.combo}</span>
-                <span class="combo-label">NEAR MISS!</span>
-                ${multiplierText ? `<span class="combo-multi">${multiplierText}</span>` : ''}
-            `;
-        }
-
-        this.elements.comboDisplay.classList.remove('hidden');
-        this.elements.comboDisplay.style.opacity = '1';
-        this.elements.comboDisplay.style.transform = `scale(${1 + comboData.intensity * 0.3})`;
-
-        this.comboTimeout = setTimeout(() => {
-            this.elements.comboDisplay.style.opacity = '0';
-            this.elements.comboDisplay.style.transform = 'scale(1)';
-            setTimeout(() => {
-                this.elements.comboDisplay?.classList.add('hidden');
-            }, 300);
-        }, 1000);
+    hideSectorBanner() {
+        clearTimeout(this._bannerTimer);
+        this.el.banner.classList.remove('show');
     }
 
-    /**
-     * Generate and copy a share card to clipboard
-     * @private
-     */
-    async _share(btn) {
-        const score = this._lastScore;
-        const best = this._lastHighScore;
-        const canvas = document.getElementById('shareCanvas');
-        if (!canvas) return;
+    comboHit(result) {
+        this.el.combo.hidden = false;
+        this.el.comboCount.textContent = `×${result.combo}`;
+        this.el.comboBonus.textContent = `+${result.bonus}`;
+        this.el.combo.classList.remove('pop');
+        void this.el.combo.offsetWidth;
+        this.el.combo.classList.add('pop');
+    }
 
+    /** Called every rendered frame with 0..1 of the combo window left */
+    updateComboMeter(windowLeft) {
+        if (windowLeft <= 0) {
+            if (!this.el.combo.hidden) this.el.combo.hidden = true;
+            return;
+        }
+        this.el.comboMeter.style.transform = `scaleX(${windowLeft.toFixed(3)})`;
+    }
+
+    // ---------- Toasts ----------
+
+    toast(html, drawShip) {
+        const t = document.createElement('div');
+        t.className = 'toast';
+        if (drawShip) {
+            const c = document.createElement('canvas');
+            t.appendChild(c);
+            drawShip(c);
+        }
+        const body = document.createElement('div');
+        body.innerHTML = html;
+        t.appendChild(body);
+        this.el.toasts.appendChild(t);
+        setTimeout(() => {
+            t.classList.add('out');
+            setTimeout(() => t.remove(), 320);
+        }, 2600);
+    }
+
+    // ---------- Pause ----------
+
+    showPause(info) {
+        this.el.pauseInfo.textContent = info;
+        this.openSheet('pause');
+    }
+
+    hidePause() {
+        this.closeAllSheets();
+    }
+
+    // ---------- Results ----------
+
+    showGameOver(s, drawPreview) {
+        this.lastSummary = s;
+        this.setPlaying(false);
+        this.el.hud.hidden = true;
+        this.el.combo.hidden = true;
+        this.el.dailyBadge.hidden = true;
+        this.el.ghostBadge.hidden = true;
+        this.hideSectorBanner();
+        this.closeAllSheets();
+
+        const cfg = getLevelConfig(s.levelIdx);
+        this.el.goEyebrow.textContent = `${s.daily ? 'Daily run' : 'Ship destroyed'} · Sector ${pad2(cfg.id)} ${cfg.name}`;
+        this.el.goScore.textContent = s.score;
+
+        const v = this.el.goVerdict;
+        v.classList.remove('best');
+        if (s.daily) {
+            if (s.dailyResult.isNewBest && s.score > 0) {
+                v.textContent = "New daily best";
+                v.classList.add('best');
+            } else {
+                v.textContent = `Today's best ${s.dailyResult.best} · attempt ${s.dailyAttempts}`;
+            }
+        } else if (s.isNewBest && s.score > 0) {
+            v.textContent = 'New best';
+            v.classList.add('best');
+        } else if (s.best - s.score <= 5 && s.score > 0) {
+            v.textContent = `${s.best - s.score === 0 ? 'Tied your best' : `${s.best - s.score} short of your best`}`;
+        } else {
+            v.textContent = s.score === 0 ? 'Tap or press Space to thrust' : '';
+        }
+
+        this.el.goBest.textContent = s.daily ? s.dailyResult.best : s.best;
+        this.el.goNear.textContent = s.combo.nearMisses;
+        this.el.goCombo.textContent = s.combo.maxCombo ? `×${s.combo.maxCombo}` : '—';
+        this.el.goBonus.textContent = `+${s.combo.bonusPoints}`;
+        this.el.goBest.parentElement.querySelector('dt').textContent = s.daily ? 'Today' : 'Best';
+
+        // Unlocked ships
+        this.el.goUnlocks.innerHTML = '';
+        for (const ship of s.unlocks) {
+            const card = document.createElement('div');
+            card.className = 'unlock-card';
+            const c = document.createElement('canvas');
+            card.appendChild(c);
+            card.insertAdjacentHTML('beforeend', `
+                <div><small>Ship unlocked</small><strong>${escapeHtml(ship.name)}</strong></div>
+                <button type="button" class="btn btn-ghost">Equip</button>
+            `);
+            const btn = card.querySelector('button');
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.h.selectShip(ship.id);
+                btn.textContent = 'Equipped';
+                btn.disabled = true;
+            });
+            this.el.goUnlocks.appendChild(card);
+            drawPreview(c, ship, 1.1);
+        }
+
+        // Next unlock
+        if (s.nextUnlock) {
+            this.el.goNext.hidden = false;
+            this.el.goNextName.textContent = `Next: ${s.nextUnlock.name}`;
+            this.el.goNextText.textContent = s.nextUnlock.unlockCondition.label;
+            this.el.goNextBar.style.width = `${Math.round(s.nextUnlock.progress.value * 100)}%`;
+        } else {
+            this.el.goNext.hidden = true;
+        }
+
+        // Leaderboard: ask for a name once, otherwise it's saved automatically
+        this.el.nameForm.hidden = !s.askName;
+        this.el.goSaved.hidden = true;
+        if (s.saved) this.showSaved(s.saved);
+
+        this.el.retryHint.classList.remove('show');
+        this.el.gameover.hidden = false;
+        if (this._keyboardUser) $('retryBtn').focus({ preventScroll: true });
+    }
+
+    armRetryHint() {
+        this.el.retryHint.classList.add('show');
+    }
+
+    hideGameOver() {
+        this.el.gameover.hidden = true;
+    }
+
+    isGameOverVisible() {
+        return !this.el.gameover.hidden;
+    }
+
+    isTyping() {
+        const a = document.activeElement;
+        return a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA');
+    }
+
+    showSaved(result) {
+        if (!result || !result.success) return;
+        this.el.goSaved.hidden = false;
+        this.el.goSaved.textContent = `Saved to ranks · #${result.position}${result.isLocal ? ' on this device' : ''}`;
+    }
+
+    // ---------- Share card ----------
+
+    async _share() {
+        const s = this.lastSummary;
+        if (!s) return;
+        const btn = this.el.shareBtn;
+        const label = btn.querySelector('span');
+        const original = label.textContent;
+        const canvas = $('shareCanvas');
         const W = 1200, H = 630;
         canvas.width = W;
         canvas.height = H;
         const ctx = canvas.getContext('2d');
+        const cfg = getLevelConfig(s.levelIdx);
 
-        // Background
-        ctx.fillStyle = '#0f172a';
+        await document.fonts?.ready;
+
+        const bg = ctx.createLinearGradient(0, 0, 0, H);
+        bg.addColorStop(0, cfg.bgGradient[0]);
+        bg.addColorStop(1, cfg.bgGradient[1]);
+        ctx.fillStyle = bg;
         ctx.fillRect(0, 0, W, H);
 
-        // Scanline grid
-        ctx.strokeStyle = 'rgba(74,222,128,0.05)';
+        ctx.strokeStyle = 'rgba(255,255,255,0.05)';
         ctx.lineWidth = 1;
-        for (let y = 0; y < H; y += 30) {
-            ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
-        }
-        for (let x = 0; x < W; x += 30) {
-            ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
-        }
+        for (let y = 0; y < H; y += 30) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
 
-        // Neon green glow title
-        ctx.save();
-        ctx.shadowColor = '#4ade80';
-        ctx.shadowBlur = 60;
-        ctx.fillStyle = '#4ade80';
-        ctx.font = 'bold 110px "Space Grotesk", sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('NEON GLIDER', W / 2, 220);
+        ctx.save();
+        ctx.shadowColor = cfg.color;
+        ctx.shadowBlur = 50;
+        ctx.fillStyle = cfg.color;
+        ctx.font = 'bold 96px "Space Grotesk", sans-serif';
+        ctx.fillText('NEON GLIDER', W / 2, 190);
         ctx.restore();
 
-        // Subtitle
-        ctx.fillStyle = '#06b6d4';
-        ctx.font = '28px "Space Grotesk", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.letterSpacing = '0.3em';
-        ctx.fillText('STARFIGHTER PROTOCOL', W / 2, 275);
+        ctx.fillStyle = 'rgba(255,255,255,0.6)';
+        ctx.font = '26px "Space Grotesk", sans-serif';
+        ctx.fillText(`${s.daily ? 'DAILY RUN · ' : ''}SECTOR ${pad2(cfg.id)} · ${cfg.name}`, W / 2, 250);
 
-        // Divider
-        ctx.strokeStyle = 'rgba(255,255,255,0.15)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(W / 2 - 200, 320);
-        ctx.lineTo(W / 2 + 200, 320);
-        ctx.stroke();
-
-        // Score
         ctx.save();
-        ctx.shadowColor = '#4ade80';
+        ctx.shadowColor = '#ffffff';
         ctx.shadowBlur = 30;
         ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 120px "Space Grotesk", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(score, W / 2, 470);
+        ctx.font = 'bold 190px "Space Grotesk", sans-serif';
+        ctx.fillText(String(s.score), W / 2, 450);
         ctx.restore();
 
-        ctx.fillStyle = 'rgba(255,255,255,0.4)';
-        ctx.font = '22px "Space Grotesk", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('SCORE', W / 2, 510);
-
-        // Best score (if different)
-        if (score === best) {
+        ctx.font = 'bold 24px "Space Grotesk", sans-serif';
+        if (s.isNewBest && !s.daily) {
             ctx.fillStyle = '#facc15';
-            ctx.font = 'bold 20px "Space Grotesk", sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText('🏆 NEW HIGH SCORE', W / 2, 555);
+            ctx.fillText('NEW BEST', W / 2, 510);
         } else {
-            ctx.fillStyle = 'rgba(255,255,255,0.3)';
-            ctx.font = '18px "Space Grotesk", sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText(`BEST: ${best}`, W / 2, 555);
+            ctx.fillStyle = 'rgba(255,255,255,0.45)';
+            ctx.fillText(`${s.combo.nearMisses} NEAR MISSES · MAX COMBO ×${s.combo.maxCombo || 0}`, W / 2, 510);
         }
 
-        // Upcurious attribution
         ctx.fillStyle = 'rgba(255,255,255,0.3)';
         ctx.font = '18px "Space Grotesk", sans-serif';
         ctx.textAlign = 'right';
         ctx.fillText('by Upcurious', W - 40, H - 30);
 
-        const originalText = btn.textContent;
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+        if (!blob) return;
+        const file = new File([blob], `neonglider-${s.score}.png`, { type: 'image/png' });
+
         try {
-            canvas.toBlob(async (blob) => {
-                try {
-                    await navigator.clipboard.write([
-                        new ClipboardItem({ 'image/png': blob })
-                    ]);
-                    btn.textContent = '✓ Copied!';
-                } catch {
-                    // Fallback: download the image
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = `neonglider-score-${score}.png`;
-                    a.click();
-                    URL.revokeObjectURL(url);
-                    btn.textContent = '✓ Saved!';
-                }
-                setTimeout(() => { btn.textContent = originalText; }, 2500);
-            }, 'image/png');
-        } catch {
-            btn.textContent = 'Failed';
-            setTimeout(() => { btn.textContent = originalText; }, 2000);
+            if (navigator.canShare?.({ files: [file] })) {
+                await navigator.share({ files: [file], text: `I scored ${s.score} in NeonGlider` });
+                label.textContent = 'Shared';
+            } else {
+                await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+                label.textContent = 'Copied';
+            }
+        } catch (err) {
+            if (err?.name === 'AbortError') return;
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = file.name;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            label.textContent = 'Saved';
         }
-    }
-
-    /**
-     * Create screen flash effect
-     */
-    flashScreen() {
-        const flash = document.createElement('div');
-        Object.assign(flash.style, {
-            position: 'fixed',
-            top: '0',
-            left: '0',
-            width: '100%',
-            height: '100%',
-            backgroundColor: 'white',
-            opacity: '0.3',
-            transition: 'opacity 0.5s',
-            pointerEvents: 'none',
-            zIndex: '100'
-        });
-        document.body.appendChild(flash);
-
-        requestAnimationFrame(() => {
-            flash.style.opacity = '0';
-            setTimeout(() => flash.remove(), 500);
-        });
+        setTimeout(() => { label.textContent = original; }, 2200);
     }
 }

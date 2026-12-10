@@ -1,44 +1,42 @@
 /**
- * LeaderboardManager - Online leaderboard using Firebase Realtime Database
- * 
- * Setup: Create a Firebase project and add your config below
- * https://console.firebase.google.com/
+ * LeaderboardManager - Top-10 leaderboard, local by default with an
+ * optional Firebase Realtime Database backend.
+ *
+ * Setup: create a Firebase project and fill in FIREBASE_CONFIG below.
+ * Note: an unauthenticated Realtime Database accepts writes from anyone;
+ * add security rules (or a function that validates scores) before going live.
  */
 
-// Firebase configuration - Replace with your own!
 const FIREBASE_CONFIG = {
-    // TODO: Add your Firebase config here
-    // databaseURL: 'https://your-project.firebaseio.com',
     apiKey: '',
     projectId: ''
 };
 
 const LOCAL_STORAGE_KEY = 'neonGlideLeaderboard';
+const NAME_KEY = 'neonGlidePlayerName';
 const MAX_ENTRIES = 10;
+const MAX_NAME = 16;
 
 export class LeaderboardManager {
     constructor() {
         this.entries = [];
         this.playerName = '';
         this.isOnline = false;
-        this.isLoading = false;
         this.lastFetch = 0;
-        this.cacheTimeout = 60000; // 1 minute cache
-
+        this.cacheTimeout = 60000;
         this._loadLocal();
-        this._loadPlayerName();
+        try {
+            this.playerName = localStorage.getItem(NAME_KEY) || '';
+        } catch {
+            this.playerName = '';
+        }
     }
 
-    /**
-     * Load local leaderboard cache
-     * @private
-     */
     _loadLocal() {
         try {
-            const stored = localStorage.getItem(LOCAL_STORAGE_KEY);
-            if (stored) {
-                const data = JSON.parse(stored);
-                this.entries = data.entries || [];
+            const data = JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY) || 'null');
+            if (data) {
+                this.entries = (data.entries || []).filter(e => e && typeof e.score === 'number');
                 this.lastFetch = data.lastFetch || 0;
             }
         } catch (e) {
@@ -46,10 +44,6 @@ export class LeaderboardManager {
         }
     }
 
-    /**
-     * Save leaderboard cache locally
-     * @private
-     */
     _saveLocal() {
         try {
             localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify({
@@ -61,194 +55,93 @@ export class LeaderboardManager {
         }
     }
 
-    /**
-     * Load saved player name
-     * @private
-     */
-    _loadPlayerName() {
-        try {
-            this.playerName = localStorage.getItem('neonGlidePlayerName') || '';
-        } catch (e) {
-            this.playerName = '';
-        }
-    }
-
-    /**
-     * Save player name
-     * @param {string} name
-     */
     setPlayerName(name) {
-        this.playerName = name.trim().substring(0, 20); // Max 20 chars
+        this.playerName = String(name).replace(/\s+/g, ' ').trim().toUpperCase().slice(0, MAX_NAME);
         try {
-            localStorage.setItem('neonGlidePlayerName', this.playerName);
+            localStorage.setItem(NAME_KEY, this.playerName);
         } catch (e) {
             console.warn('Failed to save player name:', e);
         }
+        return this.playerName;
     }
 
-    /**
-     * Get player name
-     * @returns {string}
-     */
     getPlayerName() {
         return this.playerName;
     }
 
-    /**
-     * Check if Firebase is configured
-     * @returns {boolean}
-     */
     isConfigured() {
         return !!FIREBASE_CONFIG.apiKey && !!FIREBASE_CONFIG.projectId;
     }
 
-    /**
-     * Fetch leaderboard from server
-     * @returns {Promise<Array>}
-     */
     async fetchLeaderboard() {
-        // Check cache first
-        if (Date.now() - this.lastFetch < this.cacheTimeout && this.entries.length > 0) {
-            return this.entries;
-        }
-
-        if (!this.isConfigured()) {
-            // Return local-only leaderboard
-            return this.entries;
-        }
-
-        this.isLoading = true;
-
-        try {
-            const url = `https://${FIREBASE_CONFIG.projectId}-default-rtdb.firebaseio.com/leaderboard.json?orderBy="score"&limitToLast=${MAX_ENTRIES}`;
-
-            const response = await fetch(url);
-            if (!response.ok) throw new Error('Network error');
-
-            const data = await response.json();
-
-            if (data) {
-                // Convert Firebase object to array and sort
-                this.entries = Object.values(data)
-                    .sort((a, b) => b.score - a.score)
-                    .slice(0, MAX_ENTRIES);
-
-                this.lastFetch = Date.now();
-                this.isOnline = true;
-                this._saveLocal();
+        const fresh = Date.now() - this.lastFetch < this.cacheTimeout;
+        if (this.isConfigured() && !fresh) {
+            try {
+                const url = `https://${FIREBASE_CONFIG.projectId}-default-rtdb.firebaseio.com/leaderboard.json?orderBy="score"&limitToLast=${MAX_ENTRIES}`;
+                const response = await fetch(url);
+                if (!response.ok) throw new Error('Network error');
+                const data = await response.json();
+                if (data) {
+                    this.entries = Object.values(data)
+                        .filter(e => e && typeof e.score === 'number')
+                        .sort((a, b) => b.score - a.score)
+                        .slice(0, MAX_ENTRIES);
+                    this.lastFetch = Date.now();
+                    this.isOnline = true;
+                    this._saveLocal();
+                }
+            } catch (e) {
+                console.warn('Failed to fetch leaderboard:', e);
+                this.isOnline = false;
             }
-        } catch (e) {
-            console.warn('Failed to fetch leaderboard:', e);
-            this.isOnline = false;
         }
-
-        this.isLoading = false;
-        return this.entries;
+        return this.getEntries();
     }
 
-    /**
-     * Submit a score to the leaderboard
-     * @param {number} score
-     * @param {number} level - Level reached
-     * @returns {Promise<Object>}
-     */
+    /** Scores of 0 never qualify */
+    qualifies(score) {
+        if (score <= 0) return false;
+        if (this.entries.length < MAX_ENTRIES) return true;
+        return score > (this.entries[this.entries.length - 1]?.score || 0);
+    }
+
     async submitScore(score, level = 1) {
-        if (!this.playerName) {
-            return { success: false, error: 'No player name set' };
-        }
+        if (!this.playerName) return { success: false, error: 'No player name set' };
 
-        const entry = {
-            name: this.playerName,
-            score: score,
-            level: level,
-            timestamp: Date.now()
-        };
-
-        // Add to local entries
+        const entry = { name: this.playerName, score, level, timestamp: Date.now() };
         this.entries.push(entry);
         this.entries.sort((a, b) => b.score - a.score);
         this.entries = this.entries.slice(0, MAX_ENTRIES);
         this._saveLocal();
 
-        if (!this.isConfigured()) {
-            return { success: true, position: this._getPosition(score), isLocal: true };
-        }
+        const position = this.entries.indexOf(entry) + 1;
+
+        if (!this.isConfigured()) return { success: true, position, isLocal: true };
 
         try {
             const url = `https://${FIREBASE_CONFIG.projectId}-default-rtdb.firebaseio.com/leaderboard.json`;
-
             const response = await fetch(url, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(entry)
             });
-
             if (!response.ok) throw new Error('Submit failed');
-
-            // Refresh leaderboard
+            this.lastFetch = 0;
             await this.fetchLeaderboard();
-
-            return {
-                success: true,
-                position: this._getPosition(score),
-                isOnline: true
-            };
+            return { success: true, position, isOnline: true };
         } catch (e) {
             console.warn('Failed to submit score:', e);
-            return {
-                success: true,
-                position: this._getPosition(score),
-                isLocal: true,
-                error: 'Saved locally only'
-            };
+            return { success: true, position, isLocal: true, error: 'Saved locally only' };
         }
     }
 
-    /**
-     * Get position of a score in the leaderboard
-     * @private
-     */
-    _getPosition(score) {
-        const position = this.entries.findIndex(e => e.score <= score);
-        return position === -1 ? this.entries.length + 1 : position + 1;
-    }
-
-    /**
-     * Check if score qualifies for leaderboard
-     * @param {number} score
-     * @returns {boolean}
-     */
-    qualifiesForLeaderboard(score) {
-        if (this.entries.length < MAX_ENTRIES) return true;
-        const lowestScore = this.entries[this.entries.length - 1]?.score || 0;
-        return score > lowestScore;
-    }
-
-    /**
-     * Get formatted leaderboard entries
-     * @returns {Array}
-     */
     getEntries() {
         return this.entries.map((entry, index) => ({
             rank: index + 1,
-            name: entry.name,
+            name: String(entry.name || 'PILOT'),
             score: entry.score,
             level: entry.level || 1,
-            isPlayer: entry.name === this.playerName
+            isPlayer: !!this.playerName && entry.name === this.playerName
         }));
-    }
-
-    /**
-     * Get leaderboard status
-     * @returns {Object}
-     */
-    getStatus() {
-        return {
-            isOnline: this.isOnline,
-            isLoading: this.isLoading,
-            isConfigured: this.isConfigured(),
-            entryCount: this.entries.length,
-            hasPlayerName: !!this.playerName
-        };
     }
 }

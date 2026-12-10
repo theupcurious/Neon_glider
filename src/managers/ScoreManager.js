@@ -7,68 +7,40 @@ const STORAGE_KEY = 'neonGlideHighScore';
 export class ScoreManager {
     constructor() {
         this.score = 0;
-        this.highScore = this._loadHighScore();
+        this.highScore = 0;
+        try {
+            this.highScore = parseInt(localStorage.getItem(STORAGE_KEY) || '0', 10) || 0;
+        } catch {
+            this.highScore = 0;
+        }
     }
 
-    /**
-     * Load high score from localStorage
-     * @private
-     * @returns {number}
-     */
-    _loadHighScore() {
-        const stored = localStorage.getItem(STORAGE_KEY);
-        return stored ? parseInt(stored, 10) : 0;
-    }
-
-    /**
-     * Save high score to localStorage
-     * @private
-     */
-    _saveHighScore() {
-        localStorage.setItem(STORAGE_KEY, this.highScore.toString());
-    }
-
-    /**
-     * Reset current score
-     */
     reset() {
         this.score = 0;
     }
 
-    /**
-     * Add points to score
-     * @param {number} points - Points to add
-     * @returns {number} New score
-     */
     addPoints(points = 1) {
         this.score += points;
         return this.score;
     }
 
-    /**
-     * Get current score
-     * @returns {number}
-     */
     getScore() {
         return this.score;
     }
 
-    /**
-     * Get high score
-     * @returns {number}
-     */
     getHighScore() {
         return this.highScore;
     }
 
-    /**
-     * Check and update high score if current score is higher
-     * @returns {boolean} True if new high score
-     */
+    /** Update the stored best; returns true if this run beat it */
     checkHighScore() {
         if (this.score > this.highScore) {
             this.highScore = this.score;
-            this._saveHighScore();
+            try {
+                localStorage.setItem(STORAGE_KEY, String(this.highScore));
+            } catch (e) {
+                console.warn('Failed to save high score:', e);
+            }
             return true;
         }
         return false;

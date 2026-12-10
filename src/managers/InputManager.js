@@ -1,156 +1,71 @@
 /**
- * InputManager - Unified keyboard, mouse, and touch input handling
- * Includes pause support and long-press detection
+ * InputManager - Keyboard, mouse and touch through Pointer Events.
+ *
+ * Thrust fires on press (pointerdown), not on release, so taps have no
+ * added latency. Pause lives on Esc/P, the on-screen button, and
+ * automatically when the tab or window loses focus.
  */
 
-import { EventBus } from '../core/EventBus.js';
+const JUMP_KEYS = new Set(['Space', 'Enter', 'ArrowUp', 'KeyW']);
+const UI_SELECTOR = 'button, a, input, label, select, textarea, summary, [data-ui]';
 
 export class InputManager {
     constructor() {
-        this.enabled = true;
         this.onAction = null;
-        this.onPause = null;
+        this.onEscape = null;
+        this.onFocusLost = null;
+        /** While true (in a run) jump keys are always captured */
+        this.captureKeys = false;
 
-        // Long press detection for mobile pause
-        this.longPressTimer = null;
-        this.longPressDuration = 500; // ms
-        this.isLongPress = false;
+        this._key = this._handleKey.bind(this);
+        this._pointer = this._handlePointer.bind(this);
+        this._visibility = () => { if (document.hidden) this.onFocusLost?.(); };
+        this._blur = () => this.onFocusLost?.();
 
-        this._keyHandler = this._handleKeyInput.bind(this);
-        this._touchStartHandler = this._handleTouchStart.bind(this);
-        this._touchEndHandler = this._handleTouchEnd.bind(this);
-        this._mouseHandler = this._handleMouseInput.bind(this);
-
-        window.addEventListener('keydown', this._keyHandler);
-        window.addEventListener('touchstart', this._touchStartHandler, { passive: false });
-        window.addEventListener('touchend', this._touchEndHandler, { passive: true });
-        window.addEventListener('mousedown', this._mouseHandler);
+        window.addEventListener('keydown', this._key);
+        window.addEventListener('pointerdown', this._pointer);
+        document.addEventListener('visibilitychange', this._visibility);
+        window.addEventListener('blur', this._blur);
     }
 
-    /**
-     * Set the action callback (jump/start)
-     * @param {Function} callback
-     */
-    setActionCallback(callback) {
-        this.onAction = callback;
+    setActionCallback(fn) { this.onAction = fn; }
+    setEscapeCallback(fn) { this.onEscape = fn; }
+    setFocusLostCallback(fn) { this.onFocusLost = fn; }
+
+    _isTextEntry(el) {
+        return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
     }
 
-    /**
-     * Set the pause callback
-     * @param {Function} callback
-     */
-    setPauseCallback(callback) {
-        this.onPause = callback;
-    }
-
-    /**
-     * Enable or disable input handling
-     * @param {boolean} enabled
-     */
-    setEnabled(enabled) {
-        this.enabled = enabled;
-    }
-
-    /**
-     * Handle keyboard input
-     * @private
-     */
-    _handleKeyInput(e) {
-        if (!this.enabled) return;
-
-        // Escape for pause
-        if (e.code === 'Escape' || e.code === 'KeyP') {
+    _handleKey(e) {
+        if (e.code === 'Escape' || (e.code === 'KeyP' && !this._isTextEntry(e.target))) {
             e.preventDefault();
-            if (this.onPause) this.onPause();
+            this.onEscape?.();
             return;
         }
 
-        // Spacebar or Enter for jump
-        if (e.code === 'Space' || e.code === 'Enter') {
-            e.preventDefault();
-            if (this.onAction) this.onAction(e);
+        if (!JUMP_KEYS.has(e.code)) return;
+
+        if (!this.captureKeys) {
+            // Let focused buttons, links and text fields behave natively
+            if (e.target instanceof Element && e.target.closest(UI_SELECTOR)) return;
         }
-    }
 
-    /**
-     * Handle mouse input
-     * @private
-     */
-    _handleMouseInput(e) {
-        if (!this.enabled) return;
-
-        // Ignore clicks on buttons and inputs only (not the panel itself)
-        if (e.target.closest('button, input, summary, .ship-option')) return;
-
-        if (this.onAction) {
-            this.onAction(e);
-        }
-    }
-
-    /**
-     * Handle touch start
-     * @private
-     */
-    _handleTouchStart(e) {
-        if (!this.enabled) return;
-
-        // Ignore touches on buttons and inputs only
-        if (e.target.closest('button, input, summary, .ship-option')) return;
-
-        // Prevent zoom/scroll
         e.preventDefault();
-
-        // Start long press timer for pause
-        this.isLongPress = false;
-        this.longPressTimer = setTimeout(() => {
-            this.isLongPress = true;
-            if (this.onPause) {
-                // Haptic feedback for pause
-                if (navigator.vibrate) {
-                    navigator.vibrate([50, 50, 50]);
-                }
-                this.onPause();
-            }
-        }, this.longPressDuration);
+        if (e.repeat) return; // holding a key shouldn't machine-gun thrust
+        this.onAction?.('key');
     }
 
-    /**
-     * Handle touch end
-     * @private
-     */
-    _handleTouchEnd(e) {
-        if (!this.enabled) return;
-
-        // Clear long press timer
-        if (this.longPressTimer) {
-            clearTimeout(this.longPressTimer);
-            this.longPressTimer = null;
-        }
-
-        // If it wasn't a long press, trigger action
-        if (!this.isLongPress) {
-            // Ignore if touch ended on interactive element
-            if (e.target.closest('button, .interactive, input')) return;
-
-            if (this.onAction) {
-                this.onAction(e);
-            }
-        }
-
-        this.isLongPress = false;
+    _handlePointer(e) {
+        if (e.button > 0) return;
+        this.lastPointerType = e.pointerType;
+        if (e.target instanceof Element && e.target.closest(UI_SELECTOR)) return;
+        this.onAction?.('pointer');
     }
 
-    /**
-     * Cleanup event listeners
-     */
     destroy() {
-        window.removeEventListener('keydown', this._keyHandler);
-        window.removeEventListener('touchstart', this._touchStartHandler);
-        window.removeEventListener('touchend', this._touchEndHandler);
-        window.removeEventListener('mousedown', this._mouseHandler);
-
-        if (this.longPressTimer) {
-            clearTimeout(this.longPressTimer);
-        }
+        window.removeEventListener('keydown', this._key);
+        window.removeEventListener('pointerdown', this._pointer);
+        document.removeEventListener('visibilitychange', this._visibility);
+        window.removeEventListener('blur', this._blur);
     }
 }

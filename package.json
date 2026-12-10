@@ -1,12 +1,9 @@
 {
   "name": "neonglider",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Fast-paced neon space arcade game",
+  "private": true,
   "scripts": {
-    "build:css": "tailwindcss -i ./src/input.css -o ./dist/output.css --minify",
-    "watch:css": "tailwindcss -i ./src/input.css -o ./dist/output.css --watch"
-  },
-  "devDependencies": {
-    "tailwindcss": "^3.4.0"
+    "start": "npx --yes serve -l 3000 ."
   }
 }
